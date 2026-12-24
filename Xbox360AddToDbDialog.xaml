@@ -21,8 +21,8 @@
         <TextBlock Grid.Row="4" Text="中文名称：" Margin="0,0,0,4" Foreground="{StaticResource TextSecondary}" FontSize="11"/>
         <TextBox x:Name="txtChineseName" Grid.Row="5" Margin="0,0,0,16" Padding="4,2" Style="{StaticResource RetroTextBox}"/>
         <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
-            <Button x:Name="btnOk" Content="确定" Width="76" Padding="6,3" Margin="0,0,10,0" IsDefault="True" Click="BtnOk_Click" Style="{StaticResource RetroAccentButton}"/>
-            <Button Content="取消" Width="76" Padding="6,3" IsCancel="True" Style="{StaticResource RetroButtonBase}"/>
+            <Button Tag="{StaticResource IconCheck}" x:Name="btnOk" Content="确定" MinWidth="96" Padding="6,3" Margin="0,0,10,0" IsDefault="True" Click="BtnOk_Click" Style="{StaticResource RetroAccentButton}"/>
+            <Button Tag="{StaticResource IconClose}" Content="取消" MinWidth="96" Padding="6,3" IsCancel="True" Style="{StaticResource RetroButtonBase}"/>
         </StackPanel>
     </Grid>
 </Window>

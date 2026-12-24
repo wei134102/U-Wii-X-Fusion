@@ -69,7 +69,7 @@ namespace U_Wii_X_Fusion.Core.Models
         public bool IsSelected
         {
             get => _isSelected;
-            set { _isSelected = value; OnPropertyChanged(); }
+            set { if (_isSelected == value) return; _isSelected = value; OnPropertyChanged(); }
         }
 
         public int Players { get; set; }

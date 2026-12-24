@@ -1,0 +1,9 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(MSBuildProjectName)'=='U-Wii-X Fusion'">
+    <StartupObject>SmokeTest</StartupObject>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)'=='U-Wii-X Fusion'">
+    <Compile Include="$(MSBuildThisFileDirectory)ScanSmokeTest.cs" />
+  </ItemGroup>
+</Project>

@@ -14,6 +14,9 @@ namespace U_Wii_X_Fusion
         private ReleaseInfo _latestRelease;
         private string _currentVersion;
 
+        /// <summary>用户在下载过程中点了「取消」并关闭了窗口</summary>
+        private volatile bool _cancelled;
+
         public UpdateWindow(UpdateService updateService, string currentVersion)
         {
             InitializeComponent();
@@ -98,6 +101,17 @@ namespace U_Wii_X_Fusion
                 MessageBox.Show("更新文件已下载并准备就绪。程序将在关闭后自动更新并重启。\n请点击【关闭】按钮完成更新。",
                     "更新准备完成", MessageBoxButton.OK, MessageBoxImage.Information);
 
+                // 关键：下载是 await 的，期间用户可能已点「取消」关掉本窗口，
+                // 甚至主窗口已隐藏到托盘 / 正打开着数据库查询窗口。
+                // 此时若直接 Shutdown，会把主窗口一并关掉，导致
+                // RestoreMainWindowFromTray() 对已关闭的窗口调用 Show() 而抛异常。
+                if (_cancelled || !IsVisible)
+                {
+                    MessageBox.Show("更新包已下载并准备就绪，请手动重启程序以完成更新。",
+                        "更新就绪", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
                 Application.Current.Shutdown();
             }
             catch (Exception ex)
@@ -114,6 +128,7 @@ namespace U_Wii_X_Fusion
 
         private void BtnCancel_Click(object sender, RoutedEventArgs e)
         {
+            _cancelled = true;
             Close();
         }
     }

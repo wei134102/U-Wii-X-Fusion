@@ -6,7 +6,7 @@
         xmlns:local="clr-namespace:U_Wii_X_Fusion"
         mc:Ignorable="d"
         Title="Wii U 游戏查询"
-        Height="750" Width="950"
+        Height="630" Width="950" MinHeight="420" MinWidth="720"
         WindowStartupLocation="CenterOwner"
         Background="{StaticResource PrimaryBg}">
     <Grid Background="{StaticResource SecondaryBg}" Margin="10">
@@ -36,13 +36,13 @@
 
         <!-- 搜索与筛选区域 - 可折叠 -->
         <Expander Grid.Row="1" x:Name="expQueryFilter" Header="搜索与筛选" IsExpanded="True" Style="{StaticResource RetroExpander}" Margin="0,0,0,10">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" CanContentScroll="False" MaxHeight="200">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" CanContentScroll="False" MaxHeight="135">
             <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderColor}" BorderThickness="1" CornerRadius="0,0,4,4" Padding="10">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                         <TextBox x:Name="txtSearch" Width="260" Style="{StaticResource RetroTextBox}" ToolTip="输入游戏ID或名称"/>
-                        <Button x:Name="btnSearch" Content="搜索" Width="64" Margin="8,0,0,0" Style="{StaticResource RetroButtonBase}" FontSize="11"/>
-                        <Button x:Name="btnClearSearch" Content="清除" Width="64" Margin="6,0,0,0" Style="{StaticResource RetroButtonBase}" FontSize="11"/>
+                        <Button Tag="{StaticResource IconSearch}" x:Name="btnSearch" Content="搜索" MinWidth="84" Margin="8,0,0,0" Style="{StaticResource RetroButtonBase}" FontSize="11"/>
+                        <Button Tag="{StaticResource IconClose}" x:Name="btnClearSearch" Content="清除" MinWidth="84" Margin="6,0,0,0" Style="{StaticResource RetroButtonBase}" FontSize="11"/>
                     </StackPanel>
                     <WrapPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,16,0">
@@ -84,7 +84,7 @@
                                 <ComboBoxItem>NTSC-J</ComboBoxItem>
                             </ComboBox>
                         </StackPanel>
-                        <Button x:Name="btnApplyFilters" Content="应用筛选" Width="80" Style="{StaticResource RetroAccentButton}" FontSize="11"/>
+                        <Button Tag="{StaticResource IconFilter}" x:Name="btnApplyFilters" Content="应用筛选" MinWidth="100" Style="{StaticResource RetroAccentButton}" FontSize="11"/>
                     </WrapPanel>
                 </StackPanel>
             </Border>
@@ -135,7 +135,7 @@
                                     <ComboBoxItem>full</ComboBoxItem>
                                 </ComboBox>
                             </StackPanel>
-                            <Border BorderBrush="{StaticResource BorderColor}" BorderThickness="1" CornerRadius="3" Height="180" Background="{StaticResource SecondaryBg}" Cursor="Hand">
+                            <Border BorderBrush="{StaticResource BorderColor}" BorderThickness="1" CornerRadius="3" Height="140" Background="{StaticResource SecondaryBg}" Cursor="Hand">
                                 <Image x:Name="imgCover" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" MouseLeftButtonDown="ImgCover_MouseLeftButtonDown" Cursor="Hand"/>
                             </Border>
                             <TextBlock x:Name="txtCoverStatus" Text="请选择游戏查看封面" HorizontalAlignment="Center" Margin="0,4,0,0" FontSize="10" Foreground="{StaticResource TextMuted}"/>
@@ -145,11 +145,9 @@
                     <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource BorderColor}" BorderThickness="1" CornerRadius="4" Padding="8">
                         <StackPanel>
                             <TextBlock Text="游戏详情" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
-                            <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="250">
-                                <StackPanel x:Name="spGameDetails" MinHeight="100">
+                                <StackPanel x:Name="spGameDetails" MinHeight="70">
                                     <TextBlock Text="选择游戏查看详情" HorizontalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,40,0,0" FontSize="11"/>
                                 </StackPanel>
-                            </ScrollViewer>
                         </StackPanel>
                     </Border>
                 </StackPanel>

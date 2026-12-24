@@ -21,6 +21,7 @@ namespace U_Wii_X_Fusion
         public AuroraDatabaseWindow()
         {
             InitializeComponent();
+            App.FitWindowOnOpen(this);
             var icon = App.GetWindowIcon();
             if (icon != null) Icon = icon;
             _luaFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data", "lua");

@@ -21,6 +21,7 @@ namespace U_Wii_X_Fusion
         public Xbox360GameQueryWindow(string coverPath = "")
         {
             InitializeComponent();
+            App.FitWindowOnOpen(this);
             var icon = App.GetWindowIcon();
             if (icon != null) Icon = icon;
             _coverPath = coverPath ?? string.Empty;

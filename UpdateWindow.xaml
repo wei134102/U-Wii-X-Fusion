@@ -34,8 +34,8 @@
         <ProgressBar x:Name="pbDownload" Grid.Row="2" Margin="0,0,0,10" Visibility="Collapsed"/>
 
         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button x:Name="btnDownload" Content="下载更新" Width="90" Padding="6,3" Margin="0,0,10,0" Click="BtnDownload_Click" IsEnabled="False" Style="{StaticResource RetroAccentButton}"/>
-            <Button x:Name="btnCancel" Content="关闭" Width="70" Padding="6,3" Click="BtnCancel_Click" Style="{StaticResource RetroButtonBase}"/>
+            <Button Tag="{StaticResource IconDownload}" x:Name="btnDownload" Content="下载更新" MinWidth="110" Padding="6,3" Margin="0,0,10,0" Click="BtnDownload_Click" IsEnabled="False" Style="{StaticResource RetroAccentButton}"/>
+            <Button Tag="{StaticResource IconClose}" x:Name="btnCancel" Content="关闭" MinWidth="90" Padding="6,3" Click="BtnCancel_Click" Style="{StaticResource RetroButtonBase}"/>
         </StackPanel>
     </Grid>
 </Window>

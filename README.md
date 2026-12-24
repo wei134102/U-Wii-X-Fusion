@@ -143,3 +143,52 @@
 - 本项目仅供学习与个人使用，请勿用于商业或传播未授权游戏内容。
 
 Copyright © 2026
+
+
+## 1.0.0.15 performance and stability update
+
+- Wii/NGC, Wii U and Xbox 360 directory scans run on a background worker. A staged list is merged on the UI thread after success. Other operations are temporarily disabled during a scan to avoid concurrent list changes.
+- File paths are de-duplicated, including repeated imports. NGC multi-disc accounting is performed only on newly scanned data. Existing selection states are retained on additive scans.
+- Search is debounced by 180 ms, filter inputs are captured once per refresh, and DataGrid rows are recycled. The Wii/NGC count now reflects the visible filtered list.
+- WIT conversion drains both output pipes, prevents identical input/output paths, and waits for cancellation before closing the progress window. No automatic deletion of games or saves.
+- Windows x86 Release, .NET Framework 4.8. The existing Visual Studio solution remains the normal build entry point. Test code is in `tests/ScanSmokeTest.cs`; `tests/create_scan_fixtures.py` generates original synthetic images and TMD headers in a fresh test output directory. No ROMs are included in the regression fixtures.
+- Validated 15 checks through the real WPF MainWindow and dialog: scan counts, split WBFS and NGC sizes, Wii U content grouping, Xbox scanning, repeat imports, live search, dispatcher responsiveness and cancellation lifecycle. Physical console FTP/copy and actual WIT conversion still need separate tests.
+
+
+## 1.0.0.16 interface redesign
+
+- Redesigned Wii/NGC, Wii U and Xbox 360 library layouts. Search is always visible, advanced filters fold away, and the tool strip uses the full available width.
+- The right panel groups cover previews, game details and synopsis. Drag the splitter to adjust the panel width. Settings has a persistent Save button.
+- 30 original scalable vector icons, coordinated with all six built-in color themes. Delete is distinct from Add/Copy; the active data source is highlighted. Long table fields use ellipsis and tooltips.
+- The actual WPF window was validated at 1280x880 and 1100x700, with all six themes. Existing scan regression and new layout checks passed using synthetic fixtures. No ROM data or console connection was used.
+
+![Wii/NGC library](docs/ui-v1.0.0.16/wii-library.png)
+![Wii U library](docs/ui-v1.0.0.16/wiiu-library.png)
+![Xbox 360 library](docs/ui-v1.0.0.16/xbox-library.png)
+![Settings](docs/ui-v1.0.0.16/settings.png)
+
+The icon geometry is original XAML source in App.xaml; no external icon font or image pack is required.
+
+
+## 1.0.0.17 小屏幕与 Emulation Wii 独立管理器
+
+主窗口、原有插件编辑器默认高度 680 DIP，Wii/Wii U/Xbox 数据库查询为 630 DIP，Aurora 数据库预览为 600 DIP。打开时按当前显示器的可用工作区、DPI 自动限制初始尺寸和位置；列表、详情仍可滚动，设置的保存按钮固定于底部。不改变 Windows 显示缩放。
+
+![紧凑主界面](docs/ui-v1.0.0.17/wii-compact.png)
+![原插件编辑器](docs/ui-v1.0.0.17/wiiflow-compact.png)
+
+### Emulation Wii 独立插件
+
+在 Wii / NGC 页点击 **复古系统**，与原 **WiiFlow 插件** 及 USB Loader GX 的游戏/封面目录独立，不混用配置。选择 SD 卡根目录（例如 F:\）、完整 SD READY 镜像根目录、其 roms 或 apps/emulation_wii 目录。
+
+- **ROM 管理**：按实际文件扫描，机种筛选，中文标题/别名/拼音和路径搜索。读取前端 catalog.tsv、scan-cache.tsv 及 arcade-title-audit.tsv；未被前端收录的候选仍标为待 Wii 扫描，不能据此判定街机兼容性。
+- **导入 ROM**：选择现有机种/核心子目录，复制选定的本地 ROM；不覆盖同名文件，不自动转换街机 ROM、BIOS 或核心。
+- **核心 / CFG**：只读显示 emulators.cfg 和 cores/*/boot.dol，便于检查目录设置。
+- **匹配本地封面**：选取图片根目录，按完整相对路径优先匹配 PNG/JPEG/BMP/GX；只有无歧义时才使用短名匹配；也可为某个 ROM 手动选择。
+- **生成缺失 GX**：确认后仅写不存在的封面，原封面保留；单张替换须确认，并备份原文件。支持现有 GX 预览及 PNG 导出。
+- **前端格式**：160×208 无头 GX RGBA8，4×4 分块，每块 AR 平面、GB 平面，133120 字节（130 KiB）。等比缩放、透明补边。路径保留 ROM 的机种、所有子目录和扩展名：roms/pgm/改版/kov.zip → apps/emulation_wii/covers/pgm/改版/kov.zip.gx。规则核对自同一 Emulation Wii 项目的 source/main.c 和 tools/texture.py。
+- 生成后在 Wii 前端执行“设置 → 游戏库扫描 → 立即扫描”（如果只改封面，重新进入列表即可），PC 管理器不会直接重写 TSV、核心 CFG 或存档。
+
+![独立 GX 封面管理（合成测试数据）](docs/ui-v1.0.0.17/emulation-wii.png)
+
+代码：EmulationWiiManagerWindow.xaml/.cs 与 Core/EmulationWii/Library.cs。使用 WPF 和 .NET Framework 4.8 已有组件，无新增第三方依赖。101 项 GUI/扫描测试和 23 项独立适配测试全部通过；实机 FAT32 写入与 Wii 画面显示尚待验证。使用说明见 tests/README.md。

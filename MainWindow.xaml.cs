@@ -6,6 +6,8 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -95,6 +97,7 @@ namespace U_Wii_X_Fusion
         public MainWindow()
         {
             InitializeComponent();
+            App.FitWindowOnOpen(this);
             LoadWindowIcon();
             InitializeHeader();
             // 默认显示目录来源的游戏列表
@@ -117,6 +120,7 @@ namespace U_Wii_X_Fusion
             LoadDisc1CoverPath();
             LoadDisc2CoverPath();
             LoadDrives();
+            UpdateSourceSelection();
             RefreshWiiFilterOptions();
             ApplyWiiFilters();
             RefreshWiiUFilterOptions();
@@ -132,11 +136,15 @@ namespace U_Wii_X_Fusion
             var statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
             statusTimer.Tick += (s, _) =>
             {
+                if (_scanInProgress) return;
                 UpdateWiiListStatus();
                 UpdateWiiUListStatus();
                 UpdateXboxListStatus();
             };
             statusTimer.Start();
+            Closed += (s, _) => statusTimer.Stop();
+
+            StateChanged += (s, _) => UpdateMaximizeIcon();
         }
 
         private void InitializeXboxDatabase()
@@ -157,13 +165,23 @@ namespace U_Wii_X_Fusion
 
         private void MainWindow_Closed(object sender, EventArgs e)
         {
+            _mainWindowClosed = true;
+            _wiiFilterTimer?.Stop();
+            _wiiuFilterTimer?.Stop();
+            _xboxFilterTimer?.Stop();
             _notifyIcon?.Dispose();
             _notifyIcon = null;
         }
 
+        /// <summary>主窗口是否已进入关闭流程：关闭后 WPF 不允许再 Show()</summary>
+        private bool _mainWindowClosed;
+
         /// <summary>隐藏主窗口到任务栏右下角（系统托盘）</summary>
         private void ShowMainWindowToTray(string tooltipText)
         {
+            if (_mainWindowClosed)
+                return;
+
             if (_notifyIcon == null)
             {
                 _notifyIcon = new System.Windows.Forms.NotifyIcon();
@@ -185,9 +203,25 @@ namespace U_Wii_X_Fusion
         {
             if (_notifyIcon != null)
                 _notifyIcon.Visible = false;
-            Show();
-            WindowState = WindowState.Normal;
-            Activate();
+
+            // 主窗口已被关闭时不能再 Show()（会抛 InvalidOperationException）。
+            // 典型场景：查询窗口打开期间主窗口被关掉（如更新完成后 Application.Shutdown()、
+            // 用户从任务栏关闭），子窗口被连带关闭、ShowDialog 返回，随后走到这里。
+            if (_mainWindowClosed)
+                return;
+
+            try
+            {
+                if (!IsVisible)
+                    Show();
+                if (WindowState == WindowState.Minimized)
+                    WindowState = WindowState.Normal;
+                Activate();
+            }
+            catch (InvalidOperationException)
+            {
+                _mainWindowClosed = true;
+            }
         }
 
         private void InitializeHeader()
@@ -197,6 +231,146 @@ namespace U_Wii_X_Fusion
                 txtHeaderVersion.Text = $"v{version}";
 
             Title = $"U-Wii-X Fusion v{version}";
+        }
+
+        // ==================================================================
+        //  自绘标题栏（无边框窗口）
+        // ==================================================================
+
+        private const int WM_GETMINMAXINFO = 0x0024;
+        private const int MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+        private const string IconMaximizePath = "M 0.5,0.5 H 9.5 V 9.5 H 0.5 Z";
+        private const string IconRestorePath =
+            "M 0.5,2.5 H 7.5 V 9.5 H 0.5 Z M 2.5,2.5 V 0.5 H 9.5 V 7.5 H 7.5";
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MinMaxInfo
+        {
+            public NativePoint ptReserved;
+            public NativePoint ptMaxSize;
+            public NativePoint ptMaxPosition;
+            public NativePoint ptMinTrackSize;
+            public NativePoint ptMaxTrackSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonitorInfo
+        {
+            public int cbSize;
+            public NativeRect rcMonitor;
+            public NativeRect rcWork;
+            public int dwFlags;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, int dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+        protected override void OnSourceInitialized(EventArgs e)
+        {
+            base.OnSourceInitialized(e);
+
+            var hwnd = new WindowInteropHelper(this).Handle;
+            var source = HwndSource.FromHwnd(hwnd);
+            if (source != null)
+                source.AddHook(WndProc);
+
+            UpdateMaximizeIcon();
+        }
+
+        /// <summary>
+        /// 无边框窗口（WindowStyle=None + WindowChrome）最大化时会按"工作区 + 边框"计算尺寸，
+        /// 导致窗口溢出屏幕、任务栏被盖住。这里按当前显示器工作区强制修正。
+        /// </summary>
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg != WM_GETMINMAXINFO)
+                return IntPtr.Zero;
+
+            try
+            {
+                var monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (monitor != IntPtr.Zero)
+                {
+                    var info = new MonitorInfo();
+                    info.cbSize = Marshal.SizeOf(typeof(MonitorInfo));
+                    if (GetMonitorInfo(monitor, ref info))
+                    {
+                        var mmi = (MinMaxInfo)Marshal.PtrToStructure(lParam, typeof(MinMaxInfo));
+                        mmi.ptMaxPosition.X = info.rcWork.Left - info.rcMonitor.Left;
+                        mmi.ptMaxPosition.Y = info.rcWork.Top - info.rcMonitor.Top;
+                        mmi.ptMaxSize.X = info.rcWork.Right - info.rcWork.Left;
+                        mmi.ptMaxSize.Y = info.rcWork.Bottom - info.rcWork.Top;
+                        Marshal.StructureToPtr(mmi, lParam, true);
+                    }
+                }
+            }
+            catch
+            {
+                // 修正失败时交回系统默认处理，不让窗口因此崩溃
+            }
+
+            return IntPtr.Zero;
+        }
+
+        private void ToggleMaximize()
+        {
+            WindowState = WindowState == WindowState.Maximized
+                ? WindowState.Normal
+                : WindowState.Maximized;
+        }
+
+        private void UpdateMaximizeIcon()
+        {
+            if (icoMaximize == null)
+                return;
+
+            bool maximized = WindowState == WindowState.Maximized;
+            try
+            {
+                icoMaximize.Data = Geometry.Parse(maximized ? IconRestorePath : IconMaximizePath);
+            }
+            catch
+            {
+                // 图标绘制失败不影响窗口功能
+            }
+
+            if (btnMaximize != null)
+                btnMaximize.ToolTip = maximized ? "向下还原" : "最大化";
+        }
+
+        private void BtnMinimize_Click(object sender, RoutedEventArgs e)
+        {
+            WindowState = WindowState.Minimized;
+        }
+
+        private void BtnMaximize_Click(object sender, RoutedEventArgs e)
+        {
+            ToggleMaximize();
+        }
+
+        private void BtnClose_Click(object sender, RoutedEventArgs e)
+        {
+            Close();
         }
 
         private void InitializeDatabase()
@@ -254,6 +428,12 @@ namespace U_Wii_X_Fusion
             // btnWiiPluginEditor 已在 XAML 中指定 Click="BtnWiiPluginEditor_Click"，此处不再重复订阅，否则会弹出两个窗口
         }
 
+        private void BtnEmulationWii_Click(object sender, RoutedEventArgs e)
+        {
+            var manager = new EmulationWiiManagerWindow { Owner = this };
+            manager.ShowDialog();
+        }
+
         private void BtnWiiPluginEditor_Click(object sender, RoutedEventArgs e)
         {
             Hide();
@@ -285,91 +465,96 @@ namespace U_Wii_X_Fusion
             if (cmbWiiGenreFilter == null || cmbWiiControllerFilter == null || cmbWiiPlayersFilter == null || _scannedGames == null)
                 return;
 
-            string selectedGenre = GetComboDisplayValue(cmbWiiGenreFilter) ?? "全部类别";
-            string selectedController = GetComboDisplayValue(cmbWiiControllerFilter) ?? "全部控制器";
-            string selectedPlayers = GetComboDisplayValue(cmbWiiPlayersFilter) ?? "全部人数";
-
-            // 先放入“全部”选项，保证下拉框永不为空
-            cmbWiiGenreFilter.Items.Clear();
-            cmbWiiGenreFilter.Items.Add(new ComboBoxItem { Content = "全部类别" });
-            cmbWiiControllerFilter.Items.Clear();
-            cmbWiiControllerFilter.Items.Add(new ComboBoxItem { Content = "全部控制器" });
-            cmbWiiPlayersFilter.Items.Clear();
-            cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = "全部人数" });
-
+            _refreshingFilterOptions = true;
             try
             {
-                var genres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var controllers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string selectedGenre = GetComboDisplayValue(cmbWiiGenreFilter) ?? "全部类别";
+                string selectedController = GetComboDisplayValue(cmbWiiControllerFilter) ?? "全部控制器";
+                string selectedPlayers = GetComboDisplayValue(cmbWiiPlayersFilter) ?? "全部人数";
 
-                // 固定内置词库：保证程序启动后即可筛选
-                foreach (var genre in BuiltinWiiGenres)
-                    genres.Add(genre);
-                foreach (var controller in BuiltinWiiControllers)
-                    controllers.Add(controller);
+                // 先放入“全部”选项，保证下拉框永不为空
+                cmbWiiGenreFilter.Items.Clear();
+                cmbWiiGenreFilter.Items.Add(new ComboBoxItem { Content = "全部类别" });
+                cmbWiiControllerFilter.Items.Clear();
+                cmbWiiControllerFilter.Items.Add(new ComboBoxItem { Content = "全部控制器" });
+                cmbWiiPlayersFilter.Items.Clear();
+                cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = "全部人数" });
 
-                foreach (var game in _scannedGames.Where(g => g != null))
+                try
                 {
-                    // 1) 优先使用列表中已补全字段
-                    if (game.Genres != null)
-                    {
-                        foreach (var genre in game.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
-                            genres.Add(genre.Trim());
-                    }
-                    if (game.Controllers != null)
-                    {
-                        foreach (var controller in game.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
-                            controllers.Add(controller.Trim());
-                    }
+                    var genres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var controllers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                    // 2) 兜底：按游戏ID回查数据库，解决“列表里未补全导致下拉为空”
-                    if ((genres.Count == 0 || controllers.Count == 0) && _wiiDatabase != null)
+                    // 固定内置词库：保证程序启动后即可筛选
+                    foreach (var genre in BuiltinWiiGenres)
+                        genres.Add(genre);
+                    foreach (var controller in BuiltinWiiControllers)
+                        controllers.Add(controller);
+
+                    foreach (var game in _scannedGames.Where(g => g != null))
                     {
-                        string gameId = NormalizeGameId(game.GameId);
-                        if (!string.IsNullOrEmpty(gameId))
+                        // 1) 优先使用列表中已补全字段
+                        if (game.Genres != null)
                         {
-                            var dbGame = _wiiDatabase.GetGame(gameId);
-                            if (dbGame != null)
+                            foreach (var genre in game.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
+                                genres.Add(genre.Trim());
+                        }
+                        if (game.Controllers != null)
+                        {
+                            foreach (var controller in game.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
+                                controllers.Add(controller.Trim());
+                        }
+
+                        // 2) 兜底：按游戏ID回查数据库，解决“列表里未补全导致下拉为空”
+                        if ((genres.Count == 0 || controllers.Count == 0) && _wiiDatabase != null)
+                        {
+                            string gameId = NormalizeGameId(game.GameId);
+                            if (!string.IsNullOrEmpty(gameId))
                             {
-                                if (dbGame.Genres != null)
+                                var dbGame = _wiiDatabase.GetGame(gameId);
+                                if (dbGame != null)
                                 {
-                                    foreach (var genre in dbGame.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
-                                        genres.Add(genre.Trim());
-                                }
-                                if (dbGame.Controllers != null)
-                                {
-                                    foreach (var controller in dbGame.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
-                                        controllers.Add(controller.Trim());
+                                    if (dbGame.Genres != null)
+                                    {
+                                        foreach (var genre in dbGame.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
+                                            genres.Add(genre.Trim());
+                                    }
+                                    if (dbGame.Controllers != null)
+                                    {
+                                        foreach (var controller in dbGame.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
+                                            controllers.Add(controller.Trim());
+                                    }
                                 }
                             }
                         }
                     }
+
+                    foreach (var genre in genres.OrderBy(s => s))
+                        cmbWiiGenreFilter.Items.Add(new ComboBoxItem { Content = genre });
+                    foreach (var controller in controllers.OrderBy(s => s))
+                        cmbWiiControllerFilter.Items.Add(new ComboBoxItem { Content = controller });
+
+                    foreach (var p in Enumerable.Range(1, 8))
+                        cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = $"{p}人" });
+
+                    foreach (var p in _scannedGames.Where(g => g != null && g.Players > 0).Select(g => g.Players).Distinct().OrderBy(v => v))
+                    {
+                        string text = $"{p}人";
+                        bool exists = cmbWiiPlayersFilter.Items.OfType<ComboBoxItem>()
+                            .Any(i => string.Equals(i.Content?.ToString(), text, StringComparison.OrdinalIgnoreCase));
+                        if (!exists) cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = text });
+                    }
                 }
-
-                foreach (var genre in genres.OrderBy(s => s))
-                    cmbWiiGenreFilter.Items.Add(new ComboBoxItem { Content = genre });
-                foreach (var controller in controllers.OrderBy(s => s))
-                    cmbWiiControllerFilter.Items.Add(new ComboBoxItem { Content = controller });
-
-                foreach (var p in Enumerable.Range(1, 8))
-                    cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = $"{p}人" });
-
-                foreach (var p in _scannedGames.Where(g => g != null && g.Players > 0).Select(g => g.Players).Distinct().OrderBy(v => v))
+                catch
                 {
-                    string text = $"{p}人";
-                    bool exists = cmbWiiPlayersFilter.Items.OfType<ComboBoxItem>()
-                        .Any(i => string.Equals(i.Content?.ToString(), text, StringComparison.OrdinalIgnoreCase));
-                    if (!exists) cmbWiiPlayersFilter.Items.Add(new ComboBoxItem { Content = text });
+                    // 保持“全部”可用，不阻断页面
                 }
-            }
-            catch
-            {
-                // 保持“全部”可用，不阻断页面
-            }
 
-            SelectComboByValue(cmbWiiGenreFilter, selectedGenre, "全部类别");
-            SelectComboByValue(cmbWiiControllerFilter, selectedController, "全部控制器");
-            SelectComboByValue(cmbWiiPlayersFilter, selectedPlayers, "全部人数");
+                SelectComboByValue(cmbWiiGenreFilter, selectedGenre, "全部类别");
+                SelectComboByValue(cmbWiiControllerFilter, selectedController, "全部控制器");
+                SelectComboByValue(cmbWiiPlayersFilter, selectedPlayers, "全部人数");
+            }
+            finally { _refreshingFilterOptions = false; }
         }
 
         private static void SelectComboByValue(ComboBox comboBox, string preferredValue, string fallbackValue)
@@ -386,7 +571,7 @@ namespace U_Wii_X_Fusion
             comboBox.SelectedIndex = 0;
         }
 
-        private bool MatchesWiiFilters(GameInfo game)
+        private Func<GameInfo, bool> CreateWiiFilter()
         {
             string genre = GetComboDisplayValue(cmbWiiGenreFilter);
             string controller = GetComboDisplayValue(cmbWiiControllerFilter);
@@ -397,7 +582,7 @@ namespace U_Wii_X_Fusion
             bool controllerAll = string.IsNullOrWhiteSpace(controller) || controller == "全部控制器";
             bool playersAll = string.IsNullOrWhiteSpace(playersText) || playersText == "全部人数";
             bool searchAll = string.IsNullOrWhiteSpace(searchText);
-            if (genreAll && controllerAll && playersAll && searchAll) return true;
+            if (genreAll && controllerAll && playersAll && searchAll) return game => true;
 
             int? players = null;
             if (!playersAll && playersText.EndsWith("人"))
@@ -407,25 +592,30 @@ namespace U_Wii_X_Fusion
                     players = p;
             }
 
-            bool genreMatch = genreAll || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, genre, StringComparison.OrdinalIgnoreCase)));
-            bool controllerMatch = controllerAll || (game?.Controllers != null && game.Controllers.Any(c => string.Equals(c, controller, StringComparison.OrdinalIgnoreCase)));
-            bool playersMatch = playersAll || (game != null && game.Players == players);
-            
-            bool searchMatch = searchAll || 
-                (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
-            
-            return genreMatch && controllerMatch && playersMatch && searchMatch;
+            return game =>
+            {
+                bool genreMatch = genreAll || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, genre, StringComparison.OrdinalIgnoreCase)));
+                bool controllerMatch = controllerAll || (game?.Controllers != null && game.Controllers.Any(c => string.Equals(c, controller, StringComparison.OrdinalIgnoreCase)));
+                bool playersMatch = playersAll || (game != null && game.Players == players);
+
+                bool searchMatch = searchAll ||
+                    (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                return genreMatch && controllerMatch && playersMatch && searchMatch;
+            };
         }
 
         private void ApplyWiiFilters()
         {
+            if (_refreshingFilterOptions) return;
+            _wiiFilterTimer?.Stop();
             if (dgGames == null || _scannedGames == null) return;
             var view = CollectionViewSource.GetDefaultView(dgGames.ItemsSource ?? _scannedGames);
             if (view == null) return;
-            view.Filter = obj => MatchesWiiFilters(obj as GameInfo);
-            view.Refresh();
+            var matches = CreateWiiFilter();
+            view.Filter = obj => matches(obj as GameInfo);
             UpdateGameCount();
         }
 
@@ -456,7 +646,7 @@ namespace U_Wii_X_Fusion
 
         private void TxtWiiSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            ApplyWiiFilters();
+            ScheduleFilter(ref _wiiFilterTimer, ApplyWiiFilters);
         }
 
         private void BtnWiiFilterToggle_Click(object sender, RoutedEventArgs e)
@@ -507,7 +697,7 @@ namespace U_Wii_X_Fusion
                         drives.Add(new DriveItem
                         {
                             DisplayName = $"{drive.Name} {label} ({sizeStr}) [{typeStr}]",
-                            RootPath = drive.RootDirectory.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                            RootPath = drive.RootDirectory.FullName
                         });
                     }
                     catch { /* 忽略无权限的盘 */ }
@@ -529,32 +719,32 @@ namespace U_Wii_X_Fusion
             }
         }
 
-        private void CboDiskDrive_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private async void CboDiskDrive_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             var di = cboDiskDrive.SelectedItem as DriveItem;
             if (txtDiskDrivePlaceholder != null)
             {
                 txtDiskDrivePlaceholder.Visibility = di == null ? Visibility.Visible : Visibility.Collapsed;
             }
-            if (di == null) return;
+            if (di == null || _scanInProgress) return;
             if (_currentListSource == GameListSource.Disk1)
             {
                 _disk1Root = di.RootPath;
                 // 选中盘符后立即扫描该磁盘的 wbfs/games 目录
-                ScanGamesFromDiskRoot(_disk1Root);
+                await ScanGamesFromDiskRoot(_disk1Root);
             }
             else if (_currentListSource == GameListSource.Disk2)
             {
                 _disk2Root = di.RootPath;
-                ScanGamesFromDiskRoot(_disk2Root);
+                await ScanGamesFromDiskRoot(_disk2Root);
             }
         }
 
         /// <summary>更新游戏数量统计显示</summary>
         private void UpdateGameCount()
         {
-            var visibleGames = (dgGames?.Items?.SourceCollection as IEnumerable<object>)?.OfType<GameInfo>().ToList()
-                ?? _scannedGames;
+            if (txtGameCount == null || _scannedGames == null) return;
+            var visibleGames = dgGames != null ? dgGames.Items.OfType<GameInfo>() : _scannedGames;
             int wiiCount = visibleGames.Count(g => g.Platform == "Wii");
             int ngcCount = visibleGames.Count(g => IsNgcGame(g));
             txtGameCount.Text = $"Wii: {wiiCount}  |  NGC: {ngcCount}";
@@ -614,60 +804,159 @@ namespace U_Wii_X_Fusion
 
         #region Wii 扫描与拷贝
 
-        private void ScanAndAddGamesFromDirectory(string path, bool clearExisting, List<GameInfo> targetList)
+        private bool _scanInProgress;
+        private DispatcherTimer _wiiFilterTimer, _wiiuFilterTimer, _xboxFilterTimer;
+        private bool _refreshingFilterOptions;
+
+        private static void ScheduleFilter(ref DispatcherTimer timer, Action apply)
         {
-            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            if (timer == null)
             {
-                MessageBox.Show("所选目录不存在。", "错误", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                var pending = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+                pending.Tick += (sender, args) => { pending.Stop(); apply(); };
+                timer = pending;
             }
+            timer.Stop();
+            timer.Start();
+        }
 
-            if (clearExisting)
+
+        // The worker owns its staging list; the UI only sees it after success.
+        private async Task<List<GameInfo>> RunScanAsync(Func<List<GameInfo>> scan, TextBlock status)
+        {
+            if (_scanInProgress) return null;
+            _scanInProgress = true;
+            var previousCursor = Cursor;
+            var previousStatus = status?.Text;
+            IsEnabled = false;
+            Cursor = Cursors.Wait;
+            if (status != null) status.Text = AppLanguage.L("正在扫描游戏…", "Scanning games...");
+            try { return await Task.Run(scan); }
+            catch (Exception ex)
             {
-                targetList.Clear();
+                if (!_mainWindowClosed)
+                    MessageBox.Show(AppLanguage.L("扫描失败: ", "Scan failed: ") + ex.Message, "U-Wii-X Fusion", MessageBoxButton.OK, MessageBoxImage.Error);
+                return null;
             }
-
-            var splitExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".wbfs", ".wbf1", ".wbf2", ".wbf3", ".wbf4" };
-            try
+            finally
             {
-                var allFiles = Directory.GetFiles(path, "*.*", SearchOption.AllDirectories);
-                // 1) 分组：同一目录下 同主名的 .wbfs/.wbf1~.wbf4 视为一个分割游戏
-                var wbfsGroups = new Dictionary<string, List<(string filePath, long size)>>(StringComparer.OrdinalIgnoreCase);
-                foreach (string file in allFiles)
+                _scanInProgress = false;
+                if (!_mainWindowClosed)
                 {
-                    string ext = Path.GetExtension(file);
-                    if (string.IsNullOrEmpty(ext) || !splitExts.Contains(ext)) continue;
-                    try
-                    {
-                        string dir = Path.GetDirectoryName(file);
-                        string baseName = Path.GetFileNameWithoutExtension(file);
-                        string key = dir + "\0" + baseName;
-                        if (!wbfsGroups.TryGetValue(key, out var list))
-                        {
-                            list = new List<(string, long)>();
-                            wbfsGroups[key] = list;
-                        }
-                        long len = new FileInfo(file).Length;
-                        list.Add((file, len));
-                    }
-                    catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"跳过 {file}: {ex.Message}"); }
+                    IsEnabled = true;
+                    Cursor = previousCursor;
+                    if (status != null) status.Text = previousStatus;
                 }
+            }
+        }
 
-                foreach (var kv in wbfsGroups)
+        private static void MergeScannedGames(List<GameInfo> target, List<GameInfo> scanned, bool replace)
+        {
+            if (replace) target.Clear();
+            var paths = new HashSet<string>(target.Select(g => g.Path), StringComparer.OrdinalIgnoreCase);
+            foreach (var game in scanned)
+                if (paths.Add(game.Path)) target.Add(game);
+        }
+
+        private async Task ScanWiiPathsAsync(IEnumerable<string> paths, bool replace, List<GameInfo> target)
+        {
+            var roots = paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var scanned = await RunScanAsync(() =>
+            {
+                var result = new List<GameInfo>();
+                foreach (var path in roots)
                 {
-                    var list = kv.Value;
-                    string wbfsPath = list.FirstOrDefault(f => f.filePath.EndsWith(".wbfs", StringComparison.OrdinalIgnoreCase)).filePath;
-                    if (string.IsNullOrEmpty(wbfsPath)) continue; // 必须有 .wbfs 主文件
-                    long totalSize = list.Sum(f => f.size);
-                    string baseName = Path.GetFileNameWithoutExtension(wbfsPath);
+                    var folderGames = new List<GameInfo>();
+                    ScanWiiDirectory(path, folderGames);
+                    MergeScannedGames(result, folderGames, false);
+                }
+                PostProcessNgcMultiDisc(result);
+                return result;
+            }, txtWiiListStatus);
+            if (_mainWindowClosed || scanned == null) return;
+            MergeScannedGames(target, scanned, replace);
+            if (_scannedGames == target)
+            {
+                RefreshWiiFilterOptions();
+                ApplyWiiFilters();
+                UpdateWiiListStatus();
+            }
+        }
 
-                    // 对 .wbfs 分割游戏，仍然通过 Wii 标识器识别基础信息，然后汇总大小。
-                    var game = _wiiIdentifier.IdentifyGame(wbfsPath);
-                    if (game == null) continue;
-                    game.Size = totalSize;
+        private void ScanWiiDirectory(string path, List<GameInfo> targetList)
+        {
+            var imageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".iso", ".wad", ".gcm" };
+            var splitExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".wbfs", ".wbf1", ".wbf2", ".wbf3", ".wbf4" };
+            var allFiles = Directory.EnumerateFiles(path, "*.*", SearchOption.AllDirectories)
+                .Where(file => splitExts.Contains(Path.GetExtension(file)) ||
+                    imageExts.Contains(Path.GetExtension(file))).ToList();
+            // 1) 分组：同一目录下 同主名的 .wbfs/.wbf1~.wbf4 视为一个分割游戏
+            var wbfsGroups = new Dictionary<string, List<(string filePath, long size)>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in allFiles)
+            {
+                string ext = Path.GetExtension(file);
+                if (string.IsNullOrEmpty(ext) || !splitExts.Contains(ext)) continue;
+                try
+                {
+                    string dir = Path.GetDirectoryName(file);
+                    string baseName = Path.GetFileNameWithoutExtension(file);
+                    string key = dir + "\0" + baseName;
+                    if (!wbfsGroups.TryGetValue(key, out var list))
+                    {
+                        list = new List<(string, long)>();
+                        wbfsGroups[key] = list;
+                    }
+                    long len = new FileInfo(file).Length;
+                    list.Add((file, len));
+                }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"跳过 {file}: {ex.Message}"); }
+            }
 
-                    // 如果标识器已经从文件内容中解析出了 GameId，则优先使用；
-                    // 否则回退为文件基名（兼容老的“ID.wbfs / xxx [ID].wbfs”命名）。
+            foreach (var kv in wbfsGroups)
+            {
+                var list = kv.Value;
+                string wbfsPath = list.FirstOrDefault(f => f.filePath.EndsWith(".wbfs", StringComparison.OrdinalIgnoreCase)).filePath;
+                if (string.IsNullOrEmpty(wbfsPath)) continue; // 必须有 .wbfs 主文件
+                long totalSize = list.Sum(f => f.size);
+                string baseName = Path.GetFileNameWithoutExtension(wbfsPath);
+
+                // 对 .wbfs 分割游戏，仍然通过 Wii 标识器识别基础信息，然后汇总大小。
+                var game = _wiiIdentifier.IdentifyGame(wbfsPath);
+                if (game == null) continue;
+                game.Size = totalSize;
+
+                // 如果标识器已经从文件内容中解析出了 GameId，则优先使用；
+                // 否则回退为文件基名（兼容老的“ID.wbfs / xxx [ID].wbfs”命名）。
+                string idForDb = !string.IsNullOrWhiteSpace(game.GameId) ? game.GameId : baseName;
+                if (string.IsNullOrWhiteSpace(game.GameId))
+                    game.GameId = idForDb;
+
+                EnrichGameFromDatabase(game, idForDb);
+                targetList.Add(game);
+            }
+
+            // 2) 单文件游戏：仅 .iso / .wad / .gcm（.wbfs 已在上面分组中处理，含单独一个 .wbfs 的情况）
+            foreach (string file in allFiles)
+            {
+                string ext = Path.GetExtension(file);
+                if (string.IsNullOrEmpty(ext)) continue;
+                if (!ext.Equals(".iso", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".wad", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".gcm", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                GameInfo game = null;
+                if (_wiiIdentifier.IsSupportedFormat(file))
+                    game = _wiiIdentifier.IdentifyGame(file);
+                else if (_ngcIdentifier.IsSupportedFormat(file))
+                    game = _ngcIdentifier.IdentifyGame(file);
+
+                if (game != null)
+                {
+                    string baseName = Path.GetFileNameWithoutExtension(file);
+
+                    // 若标识器从光盘头中读出了 GameId，则优先用 GameId 去数据库匹配；
+                    // 否则仍然回退为文件名基名。
                     string idForDb = !string.IsNullOrWhiteSpace(game.GameId) ? game.GameId : baseName;
                     if (string.IsNullOrWhiteSpace(game.GameId))
                         game.GameId = idForDb;
@@ -675,53 +964,6 @@ namespace U_Wii_X_Fusion
                     EnrichGameFromDatabase(game, idForDb);
                     targetList.Add(game);
                 }
-
-                // 2) 单文件游戏：仅 .iso / .wad / .gcm（.wbfs 已在上面分组中处理，含单独一个 .wbfs 的情况）
-                foreach (string file in allFiles)
-                {
-                    string ext = Path.GetExtension(file);
-                    if (string.IsNullOrEmpty(ext)) continue;
-                    if (!ext.Equals(".iso", StringComparison.OrdinalIgnoreCase) &&
-                        !ext.Equals(".wad", StringComparison.OrdinalIgnoreCase) &&
-                        !ext.Equals(".gcm", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    GameInfo game = null;
-                    if (_wiiIdentifier.IsSupportedFormat(file))
-                        game = _wiiIdentifier.IdentifyGame(file);
-                    else if (_ngcIdentifier.IsSupportedFormat(file))
-                        game = _ngcIdentifier.IdentifyGame(file);
-
-                    if (game != null)
-                    {
-                        string baseName = Path.GetFileNameWithoutExtension(file);
-
-                        // 若标识器从光盘头中读出了 GameId，则优先用 GameId 去数据库匹配；
-                        // 否则仍然回退为文件名基名。
-                        string idForDb = !string.IsNullOrWhiteSpace(game.GameId) ? game.GameId : baseName;
-                        if (string.IsNullOrWhiteSpace(game.GameId))
-                            game.GameId = idForDb;
-
-                        EnrichGameFromDatabase(game, idForDb);
-                        targetList.Add(game);
-                    }
-                }
-
-                // NGC 多盘布局（game.iso + disc2.iso + sys 文件夹）后处理：合并为一个游戏并汇总大小
-                PostProcessNgcMultiDisc(targetList);
-
-                if (_scannedGames == targetList)
-                {
-                    dgGames.Items.Refresh();
-                    RefreshWiiFilterOptions();
-                    ApplyWiiFilters();
-                    UpdateGameCount();
-                    UpdateWiiListStatus();
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"扫描时出错: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -781,7 +1023,7 @@ namespace U_Wii_X_Fusion
                     string sysDir = Path.Combine(dir, "sys");
                     if (Directory.Exists(sysDir))
                     {
-                        foreach (var f in Directory.GetFiles(sysDir, "*", SearchOption.AllDirectories))
+                        foreach (var f in Directory.EnumerateFiles(sysDir, "*", SearchOption.AllDirectories))
                         {
                             try { extraSize += new FileInfo(f).Length; }
                             catch { /* ignore individual file errors */ }
@@ -803,6 +1045,7 @@ namespace U_Wii_X_Fusion
         {
             // 仅在“目录”模式下允许添加文件/目录
             _currentListSource = GameListSource.Directory;
+            UpdateSourceSelection();
             _scannedGames = _directoryGames;
             if (dgGames != null)
                 dgGames.ItemsSource = _scannedGames;
@@ -813,9 +1056,10 @@ namespace U_Wii_X_Fusion
             }
         }
 
-        private void MenuAddDirectory_Click(object sender, RoutedEventArgs e)
+        private async void MenuAddDirectory_Click(object sender, RoutedEventArgs e)
         {
             _currentListSource = GameListSource.Directory;
+            UpdateSourceSelection();
             _scannedGames = _directoryGames;
             if (dgGames != null)
                 dgGames.ItemsSource = _scannedGames;
@@ -824,14 +1068,15 @@ namespace U_Wii_X_Fusion
                 dlg.Description = "选择包含 Wii/NGC 游戏的目录";
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                 {
-                    ScanAndAddGamesFromDirectory(dlg.SelectedPath, clearExisting: false, _directoryGames);
+                    await ScanWiiPathsAsync(new[] { dlg.SelectedPath }, false, _directoryGames);
                 }
             }
         }
 
-        private void MenuAddFile_Click(object sender, RoutedEventArgs e)
+        private async void MenuAddFile_Click(object sender, RoutedEventArgs e)
         {
             _currentListSource = GameListSource.Directory;
+            UpdateSourceSelection();
             _scannedGames = _directoryGames;
             if (dgGames != null)
                 dgGames.ItemsSource = _scannedGames;
@@ -847,14 +1092,7 @@ namespace U_Wii_X_Fusion
             if (files == null || files.Length == 0) return;
 
             // 简单复用目录扫描逻辑：对所选文件所在目录进行补充扫描（不清空）
-            foreach (var group in files.GroupBy(f => Path.GetDirectoryName(f)))
-            {
-                string dir = group.Key;
-                if (Directory.Exists(dir))
-                {
-                    ScanAndAddGamesFromDirectory(dir, clearExisting: false, _directoryGames);
-                }
-            }
+            await ScanWiiPathsAsync(files.Select(Path.GetDirectoryName).Where(Directory.Exists), false, _directoryGames);
         }
 
         private void EnrichGameFromDatabase(GameInfo game, string baseName)
@@ -902,18 +1140,22 @@ namespace U_Wii_X_Fusion
 
         private void BtnSelectAll_Click(object sender, RoutedEventArgs e)
         {
+            if (_wiiFilterTimer?.IsEnabled == true) ApplyWiiFilters();
+            var matches = CreateWiiFilter();
             if (_scannedGames == null) return;
             // 仅选中当前筛选下的条目，并取消不在筛选内的勾选（与列表视图一致）
             foreach (var g in _scannedGames.Where(x => x != null))
-                g.IsSelected = MatchesWiiFilters(g);
+                g.IsSelected = matches(g);
             dgGames.Items.Refresh();
             UpdateWiiListStatus();
         }
 
         private void BtnInvertSelect_Click(object sender, RoutedEventArgs e)
         {
+            if (_wiiFilterTimer?.IsEnabled == true) ApplyWiiFilters();
+            var matches = CreateWiiFilter();
             if (_scannedGames == null) return;
-            foreach (var g in _scannedGames.Where(x => x != null && MatchesWiiFilters(x)))
+            foreach (var g in _scannedGames.Where(x => x != null && matches(x)))
                 g.IsSelected = !g.IsSelected;
             dgGames.Items.Refresh();
             UpdateWiiListStatus();
@@ -984,65 +1226,218 @@ namespace U_Wii_X_Fusion
             DownloadWiiCoversForSelected();
         }
 
-        private void CopyLocalCoversToDiscFor(string targetCoverPath, string diskName)
+        private async void CopyLocalCoversToDiscFor(string targetCoverPath, string diskName)
         {
-            if (string.IsNullOrEmpty(_coverPath) || !Directory.Exists(_coverPath))
+            try
             {
-                MessageBox.Show("请先在设置中设置 Wii 封面存储路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
-            if (string.IsNullOrEmpty(targetCoverPath))
-            {
-                MessageBox.Show($"请先设置{diskName}的封面路径（在设置页或上方按钮设置）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
-            var selected = _scannedGames.Where(g => g.IsSelected).ToList();
-            if (selected.Count == 0)
-            {
-                MessageBox.Show("请先勾选要拷贝封面的游戏。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
-            if (!Directory.Exists(targetCoverPath))
-                Directory.CreateDirectory(targetCoverPath);
-
-            int copied = 0, skipped = 0;
-            string[] coverSubDirs = { "2D", "3d", "disc", "full" };
-
-            foreach (var game in selected)
-            {
-                if (game == null || string.IsNullOrEmpty(game.GameId)) continue;
-                string gameId = game.GameId.Trim().ToUpperInvariant();
-
-                foreach (var subDir in coverSubDirs)
+                if (string.IsNullOrEmpty(_coverPath) || !Directory.Exists(_coverPath))
                 {
-                    string srcDir = Path.Combine(_coverPath, subDir);
-                    string dstDir = Path.Combine(targetCoverPath, subDir);
-                    string srcFile = Path.Combine(srcDir, gameId + ".png");
-                    string dstFile = Path.Combine(dstDir, gameId + ".png");
+                    MessageBox.Show("请先在设置中设置 Wii 封面存储路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
 
-                    if (File.Exists(srcFile))
+                if (string.IsNullOrWhiteSpace(targetCoverPath))
+                {
+                    MessageBox.Show($"请先设置{diskName}的封面路径（在设置页或上方按钮设置）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
+                string coverBase = _coverPath;
+                targetCoverPath = targetCoverPath.Trim();
+
+                // 目标盘必须是就绪的本地驱动器；U 盘/移动硬盘被拔出或休眠时直接拦截，避免 IOException 直接把进程带走
+                string targetRoot = Path.GetPathRoot(targetCoverPath);
+                if (string.IsNullOrEmpty(targetRoot))
+                {
+                    MessageBox.Show($"{diskName}的封面路径无效：{targetCoverPath}", "本地封面拷贝", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                if (targetRoot.Length >= 2 && targetRoot[1] == ':')
+                {
+                    try
                     {
-                        if (!Directory.Exists(dstDir))
-                            Directory.CreateDirectory(dstDir);
-                        File.Copy(srcFile, dstFile, true);
-                        copied++;
+                        if (!new DriveInfo(targetRoot).IsReady)
+                        {
+                            MessageBox.Show($"{diskName}（{targetRoot}）未就绪，请确认设备已连接后重试。", "本地封面拷贝", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            return;
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        skipped++;
+                        MessageBox.Show($"{diskName}（{targetRoot}）无法访问：{ex.Message}", "本地封面拷贝", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
                     }
                 }
-            }
 
-            MessageBox.Show($"已拷贝 {copied} 个封面文件到 {diskName}（{targetCoverPath}），跳过 {skipped} 个。", "本地封面拷贝", MessageBoxButton.OK, MessageBoxImage.Information);
+                var selected = _scannedGames == null
+                    ? new List<GameInfo>()
+                    : _scannedGames.Where(g => g != null && g.IsSelected).ToList();
+                if (selected.Count == 0)
+                {
+                    MessageBox.Show("请先勾选要拷贝封面的游戏。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
+                if (!Directory.Exists(targetCoverPath))
+                    Directory.CreateDirectory(targetCoverPath);
+
+                if (txtWiiListStatus != null)
+                    txtWiiListStatus.Text = $"  正在拷贝封面到{diskName}（共 {selected.Count} 个游戏）...";
+
+                int copied = 0, skipped = 0, failed = 0;
+                var errors = new List<string>();
+
+                await System.Threading.Tasks.Task.Run(() =>
+                {
+                    string[] coverSubDirs = { "2D", "3d", "disc", "full" };
+                    char[] invalidNameChars = Path.GetInvalidFileNameChars();
+
+                    foreach (var game in selected)
+                    {
+                        if (game == null) continue;
+                        string rawId = (game.GameId ?? string.Empty).Trim();
+                        if (rawId.Length == 0) continue;
+
+                        // 关键：GameId 可能是从文件名回退来的（含 : ? * | 等），Path.Combine 在 .NET Framework 下会直接抛 ArgumentException
+                        if (rawId.IndexOfAny(invalidNameChars) >= 0)
+                        {
+                            failed++;
+                            if (errors.Count < 20) errors.Add($"[非法ID] {rawId}");
+                            continue;
+                        }
+
+                        string gameId = rawId.ToUpperInvariant();
+
+                        foreach (var subDir in coverSubDirs)
+                        {
+                            try
+                            {
+                                string srcFile = Path.Combine(coverBase, subDir, gameId + ".png");
+                                if (!File.Exists(srcFile))
+                                {
+                                    skipped++;
+                                    continue;
+                                }
+
+                                string dstDir = Path.Combine(targetCoverPath, subDir);
+                                Directory.CreateDirectory(dstDir);
+                                string dstFile = Path.Combine(dstDir, gameId + ".png");
+
+                                if (TryCopyCoverFile(srcFile, dstFile, out string copyError))
+                                {
+                                    copied++;
+                                }
+                                else
+                                {
+                                    failed++;
+                                    if (errors.Count < 20) errors.Add($"{gameId}/{subDir}: {copyError}");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                failed++;
+                                if (errors.Count < 20) errors.Add($"{gameId}/{subDir}: {ex.Message}");
+                            }
+                        }
+                    }
+                });
+
+                string msg = $"已拷贝 {copied} 个封面文件到 {diskName}（{targetCoverPath}），跳过 {skipped} 个。";
+                if (failed > 0)
+                {
+                    msg += $"\n失败 {failed} 个（文件被占用 / 只读 / 路径过长 / 磁盘写入失败等）。";
+                    if (errors.Count > 0)
+                        msg += "\n\n前若干条错误：\n" + string.Join("\n", errors);
+                }
+
+                MessageBox.Show(msg, "本地封面拷贝", MessageBoxButton.OK,
+                    failed > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+                UpdateWiiListStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("拷贝本地封面时出错：" + ex.Message, "本地封面拷贝", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        /// <summary>复制单个封面文件；目标文件被占用或只读时做一次降级重试，失败只返回原因不抛异常。</summary>
+        private static bool TryCopyCoverFile(string srcFile, string dstFile, out string error)
+        {
+            error = null;
+            try
+            {
+                File.Copy(srcFile, dstFile, true);
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 只读属性导致失败：去掉只读再试一次
+                try
+                {
+                    var attr = File.GetAttributes(dstFile);
+                    if ((attr & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
+                    {
+                        File.SetAttributes(dstFile, attr & ~FileAttributes.ReadOnly);
+                        File.Copy(srcFile, dstFile, true);
+                        return true;
+                    }
+                }
+                catch (Exception ex2)
+                {
+                    error = ex2.Message;
+                    return false;
+                }
+                error = "目标文件只读或拒绝访问";
+                return false;
+            }
+            catch (IOException)
+            {
+                // 目标被其他进程占用时重试一次（杀软/索引器扫描刚写入的文件是常见原因）
+                try
+                {
+                    System.Threading.Thread.Sleep(120);
+                    File.Copy(srcFile, dstFile, true);
+                    return true;
+                }
+                catch (Exception ex2)
+                {
+                    error = ex2.Message;
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private void UpdateSourceSelection()
+        {
+            var buttons = new[] { btnListSourceDirectory, btnListSourceDisk1, btnListSourceDisk2 };
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                var button = buttons[i];
+                if (button == null) continue;
+                if (i == (int)_currentListSource)
+                {
+                    button.SetResourceReference(Button.BackgroundProperty, "AccentSoft");
+                    button.SetResourceReference(Button.BorderBrushProperty, "AccentColor");
+                    button.SetResourceReference(Button.ForegroundProperty, "TextPrimary");
+                }
+                else
+                {
+                    button.ClearValue(Button.BackgroundProperty);
+                    button.ClearValue(Button.BorderBrushProperty);
+                    button.ClearValue(Button.ForegroundProperty);
+                }
+            }
         }
 
         private void BtnListSourceDirectory_Click(object sender, RoutedEventArgs e)
         {
             _currentListSource = GameListSource.Directory;
+            UpdateSourceSelection();
             // 目录模式：显示“添加”按钮，隐藏磁盘下拉框
             if (btnAddSource != null) btnAddSource.Visibility = Visibility.Visible;
             if (cboDiskDrive != null) cboDiskDrive.Visibility = Visibility.Collapsed;
@@ -1060,6 +1455,7 @@ namespace U_Wii_X_Fusion
         private void BtnListSourceDisk1_Click(object sender, RoutedEventArgs e)
         {
             _currentListSource = GameListSource.Disk1;
+            UpdateSourceSelection();
             // 磁盘模式：隐藏“添加”按钮，显示磁盘下拉框
             if (btnAddSource != null) btnAddSource.Visibility = Visibility.Collapsed;
             if (cboDiskDrive != null)
@@ -1083,6 +1479,7 @@ namespace U_Wii_X_Fusion
         private void BtnListSourceDisk2_Click(object sender, RoutedEventArgs e)
         {
             _currentListSource = GameListSource.Disk2;
+            UpdateSourceSelection();
             if (btnAddSource != null) btnAddSource.Visibility = Visibility.Collapsed;
             if (cboDiskDrive != null)
             {
@@ -1244,7 +1641,7 @@ namespace U_Wii_X_Fusion
 
                 foreach (var dir in searchRoots)
                 {
-                    foreach (var file in Directory.GetFiles(dir, "*.*", SearchOption.AllDirectories))
+                    foreach (var file in Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
                     {
                         string ext = Path.GetExtension(file).ToLowerInvariant();
                         if (ext != ".wbfs" && ext != ".iso" && ext != ".gcm" && ext != ".wad")
@@ -1296,45 +1693,26 @@ namespace U_Wii_X_Fusion
         }
 
         /// <summary>从指定磁盘根路径扫描 wbfs / games 目录下的 Wii/NGC 游戏，填充当前游戏列表。</summary>
-        private void ScanGamesFromDiskRoot(string rootPath)
+        private async Task ScanGamesFromDiskRoot(string rootPath)
         {
-            if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+            var target = _currentListSource == GameListSource.Disk2 ? _disk2Games : _disk1Games;
+            target.Clear();
+            if (_scannedGames == target) dgGames.Items.Refresh();
+            var roots = new[] { Path.Combine(rootPath, "wbfs"), Path.Combine(rootPath, "games") };
+            var scanned = await RunScanAsync(() =>
             {
-                MessageBox.Show("选中的磁盘路径无效或已不存在。", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
-
-            string wiiPath = Path.Combine(rootPath, "wbfs");
-            string ngcPath = Path.Combine(rootPath, "games");
-
-            // 根据当前来源选择对应列表
-            List<GameInfo> targetList = _currentListSource == GameListSource.Disk2 ? _disk2Games : _disk1Games;
-            targetList.Clear();
-
-            bool any = false;
-            if (Directory.Exists(wiiPath))
+                if (!Directory.Exists(rootPath)) throw new DirectoryNotFoundException(rootPath);
+                var result = new List<GameInfo>();
+                foreach (var path in roots.Where(Directory.Exists)) ScanWiiDirectory(path, result);
+                PostProcessNgcMultiDisc(result);
+                return result;
+            }, txtWiiListStatus);
+            if (_mainWindowClosed) return;
+            if (scanned != null) MergeScannedGames(target, scanned, true);
+            if (_scannedGames == target)
             {
-                ScanAndAddGamesFromDirectory(wiiPath, clearExisting: false, targetList);
-                any = true;
-            }
-            if (Directory.Exists(ngcPath))
-            {
-                ScanAndAddGamesFromDirectory(ngcPath, clearExisting: false, targetList);
-                any = true;
-            }
-
-            if (!any)
-            {
-                MessageBox.Show("在所选磁盘根目录下未找到 'wbfs' 或 'games' 目录。\n请确认磁盘结构是否符合约定。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-
-            // 如果当前列表指向此来源，同步刷新 UI
-            if (_scannedGames == targetList)
-            {
-                dgGames.Items.Refresh();
-                    RefreshWiiFilterOptions();
-                    ApplyWiiFilters();
-                UpdateGameCount();
+                RefreshWiiFilterOptions();
+                ApplyWiiFilters();
                 UpdateWiiListStatus();
             }
         }
@@ -1522,12 +1900,249 @@ namespace U_Wii_X_Fusion
 
         private void MenuConvertToWbfs_Click(object sender, RoutedEventArgs e)
         {
-            MessageBox.Show("转换为 WBFS 功能待实现（后续可接入 wit/wwt 或其它转换工具）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            ConvertSelectedGames("wbfs");
         }
 
         private void MenuConvertToIso_Click(object sender, RoutedEventArgs e)
         {
-            MessageBox.Show("转换为 ISO 功能待实现（后续可接入 wit/wwt 或其它转换工具）。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            ConvertSelectedGames("iso");
+        }
+
+        /// <summary>转换选中的游戏到指定格式（wbfs 或 iso）</summary>
+        private void ConvertSelectedGames(string targetFormat)
+        {
+            var settings = SettingsManager.GetSettings();
+            string witPath = settings.WitPath?.Trim();
+            
+            // 如果设置中没有配置或路径无效，尝试使用默认路径
+            if (string.IsNullOrEmpty(witPath) || !File.Exists(witPath))
+            {
+                string[] defaultPaths = new string[]
+                {
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wit", "wit.exe"),
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Dolphin-x64", "wit", "wit.exe"),
+                    Path.Combine(@"C:\Program Files\Wiimm\WIT", "wit.exe"),
+                    Path.Combine(@"C:\Program Files (x86)\Wiimm\WIT", "wit.exe")
+                };
+                
+                foreach (string path in defaultPaths)
+                {
+                    if (File.Exists(path))
+                    {
+                        witPath = path;
+                        settings.WitPath = witPath;
+                        SettingsManager.UpdateSettings(settings);
+                        break;
+                    }
+                }
+                
+                if (string.IsNullOrEmpty(witPath) || !File.Exists(witPath))
+                {
+                    var result = MessageBox.Show(
+                        AppLanguage.L("请先在设置中配置 WIT 工具路径，或将 wit 文件夹放在程序同目录下！\n\n是否打开 WIT 下载页面？", 
+                        "Please configure the WIT tool path in settings first, or place the wit folder in the program directory!\n\nDo you want to open the WIT download page?"),
+                        AppLanguage.L("提示", "Tip"),
+                        MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    
+                    if (result == MessageBoxResult.Yes)
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo("https://wit.wiimm.de/") { UseShellExecute = true });
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+            }
+
+            var selectedGames = dgGames.SelectedItems.Cast<GameInfo>().ToList();
+            if (selectedGames.Count == 0)
+            {
+                MessageBox.Show(AppLanguage.L("请先选择要转换的游戏！", "Please select games to convert first!"),
+                    AppLanguage.L("提示", "Tip"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            // 让用户选择输出目录
+            var dlg = new OpenFileDialog
+            {
+                Title = AppLanguage.L("选择输出目录", "Select Output Directory"),
+                CheckFileExists = false,
+                FileName = "选择文件夹",
+                ValidateNames = false
+            };
+            
+            // Windows 上使用对话框选择目录
+            if (dlg.ShowDialog() == true)
+            {
+                string outputDir = Path.GetDirectoryName(dlg.FileName);
+                if (string.IsNullOrEmpty(outputDir))
+                {
+                    MessageBox.Show(AppLanguage.L("请选择有效的输出目录！", "Please select a valid output directory!"),
+                        AppLanguage.L("错误", "Error"), MessageBoxButton.OK, MessageBoxImage.Error);
+                    return;
+                }
+
+                // 显示进度对话框
+                var progressDialog = new ProgressDialog
+                {
+                    Owner = this
+                };
+
+                // 设置 OnLoaded 回调，确保对话框加载完成后再启动任务
+                progressDialog.OnLoaded = () =>
+                {
+                    progressDialog.SetTotal(selectedGames.Count);
+
+                    var cts = progressDialog.CancellationToken;
+
+                    // 在后台线程执行转换
+                    Task.Run(() =>
+                    {
+                        int successCount = 0;
+                        try
+                        {
+                            foreach (var game in selectedGames)
+                            {
+                                if (cts.IsCancellationRequested)
+                                {
+                                    break;
+                                }
+
+                                // 更新状态文本（不增加进度计数）
+                                Dispatcher.Invoke(() =>
+                                {
+                                    if (string.IsNullOrEmpty(game.Path) || !File.Exists(game.Path))
+                                    {
+                                        progressDialog.SetStatus(AppLanguage.L($"游戏《{game.Title}》路径无效，跳过转换。", $"Game {game.Title} has invalid path, skipping conversion."));
+                                    }
+                                    else
+                                    {
+                                        progressDialog.SetStatus(AppLanguage.L($"正在转换：{game.Title}", $"Converting: {game.Title}"));
+                                    }
+                                });
+
+                                if (string.IsNullOrEmpty(game.Path) || !File.Exists(game.Path))
+                                {
+                                    progressDialog.IncrementProgress();
+                                    continue;
+                                }
+
+                                string inputFile = game.Path;
+                                string gameId = !string.IsNullOrEmpty(game.GameId) ? game.GameId : Path.GetFileNameWithoutExtension(inputFile);
+                                if (gameId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || gameId == "." || gameId == "..")
+                                {
+                                    progressDialog.IncrementProgress("Invalid game ID");
+                                    continue;
+                                }
+                                string outputFile = Path.Combine(outputDir, $"{gameId}.{targetFormat}");
+
+                                if (string.Equals(Path.GetFullPath(inputFile), Path.GetFullPath(outputFile), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    progressDialog.IncrementProgress(AppLanguage.L("跳过同一文件", "Skipped identical input/output path"));
+                                    continue;
+                                }
+
+                                // 避免覆盖 - 需要在 UI 线程显示对话框
+                                bool shouldSkip = false;
+                                Dispatcher.Invoke(() =>
+                                {
+                                    if (File.Exists(outputFile))
+                                    {
+                                        var overwriteResult = MessageBox.Show(
+                                            AppLanguage.L($"文件 {Path.GetFileName(outputFile)} 已存在，是否覆盖？", $"File {Path.GetFileName(outputFile)} already exists, overwrite?"),
+                                            AppLanguage.L("确认", "Confirm"),
+                                            MessageBoxButton.YesNo, MessageBoxImage.Question);
+                                        if (overwriteResult == MessageBoxResult.No)
+                                        {
+                                            progressDialog.SetStatus(AppLanguage.L($"跳过：{game.Title}", $"Skipped: {game.Title}"));
+                                            shouldSkip = true;
+                                        }
+                                    }
+                                });
+
+                                if (shouldSkip)
+                                {
+                                    progressDialog.IncrementProgress();
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    ProcessStartInfo psi = new ProcessStartInfo
+                                    {
+                                        FileName = witPath,
+                                        Arguments = $"copy \"{inputFile}\" \"{outputFile}\"",
+                                        UseShellExecute = false,
+                                        CreateNoWindow = true,
+                                        RedirectStandardOutput = true,
+                                        RedirectStandardError = true
+                                    };
+
+                                    using (var process = Process.Start(psi))
+                                    {
+                                        var stdout = process.StandardOutput.ReadToEndAsync();
+                                        var stderr = process.StandardError.ReadToEndAsync();
+                                        // 轮询等待进程完成，支持取消
+                                        while (!process.HasExited)
+                                        {
+                                            if (cts.IsCancellationRequested)
+                                            {
+                                                process.Kill();
+                                                break;
+                                            }
+                                            System.Threading.Thread.Sleep(100);
+                                        }
+
+                                        process.WaitForExit();
+                                        Task.WaitAll(stdout, stderr);
+                                        if (process.ExitCode == 0 && !cts.IsCancellationRequested)
+                                        {
+                                            successCount++;
+                                        }
+                                        else if (!cts.IsCancellationRequested)
+                                        {
+                                            string error = stderr.Result;
+                                            Dispatcher.Invoke(() =>
+                                            {
+                                                MessageBox.Show(AppLanguage.L($"转换失败：{error}", $"Conversion failed: {error}"),
+                                                    AppLanguage.L("错误", "Error"), MessageBoxButton.OK, MessageBoxImage.Error);
+                                            });
+                                        }
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    Dispatcher.Invoke(() =>
+                                    {
+                                        MessageBox.Show(AppLanguage.L($"转换失败：{ex.Message}", $"Conversion failed: {ex.Message}"),
+                                            AppLanguage.L("错误", "Error"), MessageBoxButton.OK, MessageBoxImage.Error);
+                                    });
+                                }
+
+                                // 转换完成后增加进度
+                                progressDialog.IncrementProgress();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Dispatcher.Invoke(() => MessageBox.Show(ex.Message, "U-Wii-X Fusion", MessageBoxButton.OK, MessageBoxImage.Error));
+                        }
+
+                        // 关闭对话框并显示结果 - 需要在 UI 线程
+                        Dispatcher.Invoke(() =>
+                        {
+                            progressDialog.Complete();
+                            MessageBox.Show(
+                                AppLanguage.L($"转换完成！成功：{successCount}/{selectedGames.Count}", $"Conversion completed! Success: {successCount}/{selectedGames.Count}"),
+                                AppLanguage.L("提示", "Tip"), MessageBoxButton.OK, MessageBoxImage.Information);
+                        });
+                    });
+                };
+
+                progressDialog.ShowDialog();
+            }
         }
 
         /// <summary>将选中游戏拷贝到磁盘1或磁盘2（如果目标已存在该ID则跳过）。</summary>
@@ -2030,56 +2645,61 @@ namespace U_Wii_X_Fusion
             if (cmbWiiUGenreFilter == null || cmbWiiUControllerFilter == null || cmbWiiUPlayersFilter == null || _wiiuGames == null)
                 return;
 
-            string selectedGenre = GetComboDisplayValue(cmbWiiUGenreFilter) ?? "全部类别";
-            string selectedController = GetComboDisplayValue(cmbWiiUControllerFilter) ?? "全部控制器";
-            string selectedPlayers = GetComboDisplayValue(cmbWiiUPlayersFilter) ?? "全部人数";
-
-            cmbWiiUGenreFilter.Items.Clear();
-            cmbWiiUGenreFilter.Items.Add(new ComboBoxItem { Content = "全部类别" });
-            cmbWiiUControllerFilter.Items.Clear();
-            cmbWiiUControllerFilter.Items.Add(new ComboBoxItem { Content = "全部控制器" });
-            cmbWiiUPlayersFilter.Items.Clear();
-            cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = "全部人数" });
-
-            var genres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var controllers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var genre in BuiltinWiiUGenres) genres.Add(genre);
-            foreach (var controller in BuiltinWiiUControllers) controllers.Add(controller);
-
-            foreach (var game in _wiiuGames.Where(g => g != null))
+            _refreshingFilterOptions = true;
+            try
             {
-                if (game.Genres != null)
-                {
-                    foreach (var genre in game.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
-                        genres.Add(genre.Trim());
-                }
-                if (game.Controllers != null)
-                {
-                    foreach (var controller in game.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
-                        controllers.Add(controller.Trim());
-                }
-            }
+                string selectedGenre = GetComboDisplayValue(cmbWiiUGenreFilter) ?? "全部类别";
+                string selectedController = GetComboDisplayValue(cmbWiiUControllerFilter) ?? "全部控制器";
+                string selectedPlayers = GetComboDisplayValue(cmbWiiUPlayersFilter) ?? "全部人数";
 
-            foreach (var genre in genres.OrderBy(s => s))
-                cmbWiiUGenreFilter.Items.Add(new ComboBoxItem { Content = genre });
-            foreach (var controller in controllers.OrderBy(s => s))
-                cmbWiiUControllerFilter.Items.Add(new ComboBoxItem { Content = controller });
-            foreach (var p in Enumerable.Range(1, 8))
-                cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = $"{p}人" });
-            foreach (var p in _wiiuGames.Where(g => g != null && g.Players > 0).Select(g => g.Players).Distinct().OrderBy(v => v))
-            {
-                string text = $"{p}人";
-                bool exists = cmbWiiUPlayersFilter.Items.OfType<ComboBoxItem>()
-                    .Any(i => string.Equals(i.Content?.ToString(), text, StringComparison.OrdinalIgnoreCase));
-                if (!exists) cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = text });
-            }
+                cmbWiiUGenreFilter.Items.Clear();
+                cmbWiiUGenreFilter.Items.Add(new ComboBoxItem { Content = "全部类别" });
+                cmbWiiUControllerFilter.Items.Clear();
+                cmbWiiUControllerFilter.Items.Add(new ComboBoxItem { Content = "全部控制器" });
+                cmbWiiUPlayersFilter.Items.Clear();
+                cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = "全部人数" });
 
-            SelectComboByValue(cmbWiiUGenreFilter, selectedGenre, "全部类别");
-            SelectComboByValue(cmbWiiUControllerFilter, selectedController, "全部控制器");
-            SelectComboByValue(cmbWiiUPlayersFilter, selectedPlayers, "全部人数");
+                var genres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var controllers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var genre in BuiltinWiiUGenres) genres.Add(genre);
+                foreach (var controller in BuiltinWiiUControllers) controllers.Add(controller);
+
+                foreach (var game in _wiiuGames.Where(g => g != null))
+                {
+                    if (game.Genres != null)
+                    {
+                        foreach (var genre in game.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
+                            genres.Add(genre.Trim());
+                    }
+                    if (game.Controllers != null)
+                    {
+                        foreach (var controller in game.Controllers.Where(s => !string.IsNullOrWhiteSpace(s)))
+                            controllers.Add(controller.Trim());
+                    }
+                }
+
+                foreach (var genre in genres.OrderBy(s => s))
+                    cmbWiiUGenreFilter.Items.Add(new ComboBoxItem { Content = genre });
+                foreach (var controller in controllers.OrderBy(s => s))
+                    cmbWiiUControllerFilter.Items.Add(new ComboBoxItem { Content = controller });
+                foreach (var p in Enumerable.Range(1, 8))
+                    cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = $"{p}人" });
+                foreach (var p in _wiiuGames.Where(g => g != null && g.Players > 0).Select(g => g.Players).Distinct().OrderBy(v => v))
+                {
+                    string text = $"{p}人";
+                    bool exists = cmbWiiUPlayersFilter.Items.OfType<ComboBoxItem>()
+                        .Any(i => string.Equals(i.Content?.ToString(), text, StringComparison.OrdinalIgnoreCase));
+                    if (!exists) cmbWiiUPlayersFilter.Items.Add(new ComboBoxItem { Content = text });
+                }
+
+                SelectComboByValue(cmbWiiUGenreFilter, selectedGenre, "全部类别");
+                SelectComboByValue(cmbWiiUControllerFilter, selectedController, "全部控制器");
+                SelectComboByValue(cmbWiiUPlayersFilter, selectedPlayers, "全部人数");
+            }
+            finally { _refreshingFilterOptions = false; }
         }
 
-        private bool MatchesWiiUFilters(GameInfo game)
+        private Func<GameInfo, bool> CreateWiiUFilter()
         {
             string genre = GetComboDisplayValue(cmbWiiUGenreFilter);
             string controller = GetComboDisplayValue(cmbWiiUControllerFilter);
@@ -2090,7 +2710,7 @@ namespace U_Wii_X_Fusion
             bool controllerAll = string.IsNullOrWhiteSpace(controller) || controller == "全部控制器";
             bool playersAll = string.IsNullOrWhiteSpace(playersText) || playersText == "全部人数";
             bool searchAll = string.IsNullOrWhiteSpace(searchText);
-            if (genreAll && controllerAll && playersAll && searchAll) return true;
+            if (genreAll && controllerAll && playersAll && searchAll) return game => true;
 
             int? players = null;
             if (!playersAll && playersText.EndsWith("人"))
@@ -2100,25 +2720,30 @@ namespace U_Wii_X_Fusion
                     players = p;
             }
 
-            bool genreMatch = genreAll || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, genre, StringComparison.OrdinalIgnoreCase)));
-            bool controllerMatch = controllerAll || (game?.Controllers != null && game.Controllers.Any(c => string.Equals(c, controller, StringComparison.OrdinalIgnoreCase)));
-            bool playersMatch = playersAll || (game != null && game.Players == players);
-            
-            bool searchMatch = searchAll || 
-                (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
-            
-            return genreMatch && controllerMatch && playersMatch && searchMatch;
+            return game =>
+            {
+                bool genreMatch = genreAll || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, genre, StringComparison.OrdinalIgnoreCase)));
+                bool controllerMatch = controllerAll || (game?.Controllers != null && game.Controllers.Any(c => string.Equals(c, controller, StringComparison.OrdinalIgnoreCase)));
+                bool playersMatch = playersAll || (game != null && game.Players == players);
+
+                bool searchMatch = searchAll ||
+                    (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                return genreMatch && controllerMatch && playersMatch && searchMatch;
+            };
         }
 
         private void ApplyWiiUFilters()
         {
+            if (_refreshingFilterOptions) return;
+            _wiiuFilterTimer?.Stop();
             if (dgGamesWiiU == null || _wiiuGames == null) return;
             var view = CollectionViewSource.GetDefaultView(dgGamesWiiU.ItemsSource ?? _wiiuGames);
             if (view == null) return;
-            view.Filter = obj => MatchesWiiUFilters(obj as GameInfo);
-            view.Refresh();
+            var matches = CreateWiiUFilter();
+            view.Filter = obj => matches(obj as GameInfo);
             UpdateWiiUGameCount();
         }
 
@@ -2149,7 +2774,7 @@ namespace U_Wii_X_Fusion
 
         private void TxtWiiUSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            ApplyWiiUFilters();
+            ScheduleFilter(ref _wiiuFilterTimer, ApplyWiiUFilters);
         }
 
         private void BtnWiiUFilterToggle_Click(object sender, RoutedEventArgs e)
@@ -2190,59 +2815,69 @@ namespace U_Wii_X_Fusion
         private void RefreshXboxFilterOptions()
         {
             if (cmbXboxCategoryFilter == null || _xboxGames == null) return;
-            string selectedCategory = GetComboDisplayValue(cmbXboxCategoryFilter) ?? "全部类型";
-
-            cmbXboxCategoryFilter.Items.Clear();
-            cmbXboxCategoryFilter.Items.Add(new ComboBoxItem { Content = "全部类型" });
-
-            var categories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _refreshingFilterOptions = true;
             try
             {
-                foreach (var c in _xboxTitlesDatabase?.GetCategories() ?? new List<string>())
+                string selectedCategory = GetComboDisplayValue(cmbXboxCategoryFilter) ?? "全部类型";
+
+                cmbXboxCategoryFilter.Items.Clear();
+                cmbXboxCategoryFilter.Items.Add(new ComboBoxItem { Content = "全部类型" });
+
+                var categories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
                 {
-                    if (!string.IsNullOrWhiteSpace(c)) categories.Add(c.Trim());
+                    foreach (var c in _xboxTitlesDatabase?.GetCategories() ?? new List<string>())
+                    {
+                        if (!string.IsNullOrWhiteSpace(c)) categories.Add(c.Trim());
+                    }
                 }
+                catch { }
+
+                foreach (var g in _xboxGames.Where(g => g != null))
+                {
+                    if (g.Genres == null) continue;
+                    foreach (var genre in g.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
+                        categories.Add(genre.Trim());
+                }
+
+                foreach (var c in categories.OrderBy(s => s))
+                    cmbXboxCategoryFilter.Items.Add(new ComboBoxItem { Content = c });
+
+                SelectComboByValue(cmbXboxCategoryFilter, selectedCategory, "全部类型");
             }
-            catch { }
-
-            foreach (var g in _xboxGames.Where(g => g != null))
-            {
-                if (g.Genres == null) continue;
-                foreach (var genre in g.Genres.Where(s => !string.IsNullOrWhiteSpace(s)))
-                    categories.Add(genre.Trim());
-            }
-
-            foreach (var c in categories.OrderBy(s => s))
-                cmbXboxCategoryFilter.Items.Add(new ComboBoxItem { Content = c });
-
-            SelectComboByValue(cmbXboxCategoryFilter, selectedCategory, "全部类型");
+            finally { _refreshingFilterOptions = false; }
         }
 
-        private bool MatchesXboxFilters(GameInfo game)
+        private Func<GameInfo, bool> CreateXboxFilter()
         {
             string category = GetComboDisplayValue(cmbXboxCategoryFilter);
             string searchText = txtXboxSearch?.Text?.Trim() ?? string.Empty;
             
             bool all = string.IsNullOrWhiteSpace(category) || category == "全部类型";
             bool searchAll = string.IsNullOrWhiteSpace(searchText);
-            if (all && searchAll) return true;
+            if (all && searchAll) return game => true;
             
-            bool categoryMatch = all || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, category, StringComparison.OrdinalIgnoreCase)));
-            bool searchMatch = searchAll || 
-                (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
-            
-            return categoryMatch && searchMatch;
+            return game =>
+            {
+                bool categoryMatch = all || (game?.Genres != null && game.Genres.Any(g => string.Equals(g, category, StringComparison.OrdinalIgnoreCase)));
+                bool searchMatch = searchAll ||
+                    (!string.IsNullOrWhiteSpace(game?.GameId) && game.GameId.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.Title) && game.Title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrWhiteSpace(game?.ChineseTitle) && game.ChineseTitle.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                return categoryMatch && searchMatch;
+            };
         }
 
         private void ApplyXboxFilters()
         {
+            if (_refreshingFilterOptions) return;
+            _xboxFilterTimer?.Stop();
             if (dgGamesXbox == null || _xboxGames == null) return;
             var view = CollectionViewSource.GetDefaultView(dgGamesXbox.ItemsSource ?? _xboxGames);
             if (view == null) return;
-            view.Filter = obj => MatchesXboxFilters(obj as GameInfo);
-            view.Refresh();
+            var matches = CreateXboxFilter();
+            view.Filter = obj => matches(obj as GameInfo);
             UpdateXboxGameCount();
         }
 
@@ -2271,7 +2906,7 @@ namespace U_Wii_X_Fusion
 
         private void TxtXboxSearch_TextChanged(object sender, TextChangedEventArgs e)
         {
-            ApplyXboxFilters();
+            ScheduleFilter(ref _xboxFilterTimer, ApplyXboxFilters);
         }
 
         private void BtnXboxFilterToggle_Click(object sender, RoutedEventArgs e)
@@ -2400,41 +3035,39 @@ namespace U_Wii_X_Fusion
             return null;
         }
 
-        private void ScanAndAddWiiUGamesFromDirectory(string path, bool clearExisting)
+        private async Task ScanWiiUPathsAsync(IEnumerable<string> paths)
         {
-            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            var roots = paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var scanned = await RunScanAsync(() =>
             {
-                MessageBox.Show("所选目录不存在。", "错误", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-            if (clearExisting) _wiiuGames.Clear();
-            try
-            {
-                // 1) 扫描带 title.tmd 的游戏文件夹：本体(50000)/DLC(5000C)/更新(5000E) 合并为同一游戏大小
-                ScanAndAddWiiUGamesFromTitleTmdFolders(path);
+                var result = new List<GameInfo>();
+                foreach (var path in roots) ScanWiiUDirectory(path, result);
+                return result;
+            }, txtWiiUListStatus);
+            if (_mainWindowClosed || scanned == null) return;
+            MergeScannedGames(_wiiuGames, scanned, false);
+            RefreshWiiUFilterOptions();
+            ApplyWiiUFilters();
+            UpdateWiiUListStatus();
+        }
 
-                // 2) 扫描单文件镜像 .wud / .wux / .rpx
-                var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".wud", ".wux", ".rpx" };
-                foreach (string file in Directory.GetFiles(path, "*.*", SearchOption.AllDirectories))
-                {
-                    if (!exts.Contains(Path.GetExtension(file))) continue;
-                    var game = _wiiuIdentifier.IdentifyGame(file);
-                    if (game == null) continue;
-                    string baseName = Path.GetFileNameWithoutExtension(file);
-                    string idForDb = game.GameId ?? ExtractWiiUGameIdFromFileName(baseName) ?? baseName;
-                    if (string.IsNullOrWhiteSpace(game.GameId)) game.GameId = idForDb;
-                    EnrichGameFromWiiUDatabase(game, idForDb);
-                    _wiiuGames.Add(game);
-                }
+        private void ScanWiiUDirectory(string path, List<GameInfo> result)
+        {
+            // 1) 扫描带 title.tmd 的游戏文件夹：本体(50000)/DLC(5000C)/更新(5000E) 合并为同一游戏大小
+            ScanAndAddWiiUGamesFromTitleTmdFolders(path, result);
 
-                dgGamesWiiU?.Items.Refresh();
-                RefreshWiiUFilterOptions();
-                ApplyWiiUFilters();
-                UpdateWiiUGameCount();
-            }
-            catch (Exception ex)
+            // 2) 扫描单文件镜像 .wud / .wux / .rpx
+            var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".wud", ".wux", ".rpx" };
+            foreach (string file in Directory.EnumerateFiles(path, "*.*", SearchOption.AllDirectories))
             {
-                MessageBox.Show($"扫描 Wii U 游戏时出错: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                if (!exts.Contains(Path.GetExtension(file))) continue;
+                var game = _wiiuIdentifier.IdentifyGame(file);
+                if (game == null) continue;
+                string baseName = Path.GetFileNameWithoutExtension(file);
+                string idForDb = game.GameId ?? ExtractWiiUGameIdFromFileName(baseName) ?? baseName;
+                if (string.IsNullOrWhiteSpace(game.GameId)) game.GameId = idForDb;
+                EnrichGameFromWiiUDatabase(game, idForDb);
+                result.Add(game);
             }
         }
 
@@ -2442,7 +3075,7 @@ namespace U_Wii_X_Fusion
         /// 扫描包含 title.tmd 的游戏文件夹。递归查找所有子目录；title.tmd 可在文件夹根或 meta 子目录下。
         /// 50000=本体，5000C=DLC，5000E=更新；同一游戏（相同后 8 位）的本体+DLC+更新合并为一条，大小为三者之和。
         /// </summary>
-        private void ScanAndAddWiiUGamesFromTitleTmdFolders(string parentPath)
+        private void ScanAndAddWiiUGamesFromTitleTmdFolders(string parentPath, List<GameInfo> result)
         {
             const string titleTmdName = "title.tmd";
             var foldersWithTmd = new List<(string FolderPath, string TmdPath)>();
@@ -2525,7 +3158,7 @@ namespace U_Wii_X_Fusion
                     game.ChineseTitle = chineseName;
                     game.Title = englishName;
                 }
-                _wiiuGames.Add(game);
+                result.Add(game);
             }
         }
 
@@ -2559,7 +3192,7 @@ namespace U_Wii_X_Fusion
             long total = 0;
             try
             {
-                foreach (string file in Directory.GetFiles(dir, "*.*", SearchOption.AllDirectories))
+                foreach (string file in Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
                 {
                     try { total += new FileInfo(file).Length; }
                     catch { }
@@ -2578,17 +3211,17 @@ namespace U_Wii_X_Fusion
             }
         }
 
-        private void MenuWiiUAddDirectory_Click(object sender, RoutedEventArgs e)
+        private async void MenuWiiUAddDirectory_Click(object sender, RoutedEventArgs e)
         {
             using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
             {
                 dlg.Description = "选择包含 Wii U 游戏的目录（含 title.tmd 的文件夹 或 .wud/.wux/.rpx 镜像）";
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
-                    ScanAndAddWiiUGamesFromDirectory(dlg.SelectedPath, clearExisting: false);
+                    await ScanWiiUPathsAsync(new[] { dlg.SelectedPath });
             }
         }
 
-        private void MenuWiiUAddFile_Click(object sender, RoutedEventArgs e)
+        private async void MenuWiiUAddFile_Click(object sender, RoutedEventArgs e)
         {
             var ofd = new OpenFileDialog
             {
@@ -2597,8 +3230,7 @@ namespace U_Wii_X_Fusion
                 Multiselect = true
             };
             if (ofd.ShowDialog() != true) return;
-            foreach (var dir in ofd.FileNames.Select(Path.GetDirectoryName).Where(d => !string.IsNullOrEmpty(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
-                ScanAndAddWiiUGamesFromDirectory(dir, clearExisting: false);
+            await ScanWiiUPathsAsync(ofd.FileNames.Select(Path.GetDirectoryName).Where(Directory.Exists));
         }
 
         private void BtnWiiUSelect_Click(object sender, RoutedEventArgs e)
@@ -2612,17 +3244,21 @@ namespace U_Wii_X_Fusion
 
         private void BtnWiiUSelectAll_Click(object sender, RoutedEventArgs e)
         {
+            if (_wiiuFilterTimer?.IsEnabled == true) ApplyWiiUFilters();
+            var matches = CreateWiiUFilter();
             if (_wiiuGames == null) return;
             foreach (var g in _wiiuGames.Where(x => x != null))
-                g.IsSelected = MatchesWiiUFilters(g);
+                g.IsSelected = matches(g);
             dgGamesWiiU?.Items.Refresh();
             UpdateWiiUListStatus();
         }
 
         private void BtnWiiUInvertSelect_Click(object sender, RoutedEventArgs e)
         {
+            if (_wiiuFilterTimer?.IsEnabled == true) ApplyWiiUFilters();
+            var matches = CreateWiiUFilter();
             if (_wiiuGames == null) return;
-            foreach (var g in _wiiuGames.Where(x => x != null && MatchesWiiUFilters(x)))
+            foreach (var g in _wiiuGames.Where(x => x != null && matches(x)))
                 g.IsSelected = !g.IsSelected;
             dgGamesWiiU?.Items.Refresh();
             UpdateWiiUListStatus();
@@ -2829,8 +3465,14 @@ namespace U_Wii_X_Fusion
                 Owner = this
             };
             ShowMainWindowToTray("U-Wii-X Fusion（Wii U 游戏查询中）");
-            queryWindow.ShowDialog();
-            RestoreMainWindowFromTray();
+            try
+            {
+                queryWindow.ShowDialog();
+            }
+            finally
+            {
+                RestoreMainWindowFromTray();
+            }
         }
 
         private void MenuWiiUSearchGameVideo_Click(object sender, RoutedEventArgs e)
@@ -3211,7 +3853,7 @@ namespace U_Wii_X_Fusion
             }
         }
 
-        private void MenuXboxAddFile_Click(object sender, RoutedEventArgs e)
+        private async void MenuXboxAddFile_Click(object sender, RoutedEventArgs e)
         {
             var ofd = new OpenFileDialog
             {
@@ -3220,24 +3862,29 @@ namespace U_Wii_X_Fusion
                 Multiselect = true
             };
             if (ofd.ShowDialog() != true) return;
-            foreach (var path in ofd.FileNames)
+            var files = ofd.FileNames;
+            var scanned = await RunScanAsync(() =>
             {
-                if (!File.Exists(path)) continue;
-                var game = _xboxIdentifier.IdentifyGame(path);
-                if (game != null)
+                var result = new List<GameInfo>();
+                foreach (var path in files)
                 {
+                    if (!File.Exists(path)) continue;
+                    var game = _xboxIdentifier.IdentifyGame(path);
+                    if (game == null) continue;
                     EnrichXboxGameFromDatabase(game);
-                    _xboxGames.Add(game);
+                    result.Add(game);
                 }
-            }
-            dgGamesXbox?.Items.Refresh();
+                return result;
+            }, txtXboxListStatus);
+            if (_mainWindowClosed || scanned == null) return;
+            MergeScannedGames(_xboxGames, scanned, false);
             RefreshXboxFilterOptions();
             ApplyXboxFilters();
             UpdateXboxGameCount();
             UpdateXboxListStatus();
         }
 
-        private void MenuXboxAddDirectory_Click(object sender, RoutedEventArgs e)
+        private async void MenuXboxAddDirectory_Click(object sender, RoutedEventArgs e)
         {
             using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
             {
@@ -3249,42 +3896,34 @@ namespace U_Wii_X_Fusion
                 var path = dlg.SelectedPath;
                 SettingsManager.GetSettings().LastXboxScanPath = path;
                 SettingsManager.SaveSettings();
-                ScanAndAddXboxGamesFromDirectory(path);
+                await ScanAndAddXboxGamesFromDirectory(path);
             }
         }
 
-        private void ScanAndAddXboxGamesFromDirectory(string dir)
+        private async Task ScanAndAddXboxGamesFromDirectory(string dir)
         {
-            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
-            try
+            var scanned = await RunScanAsync(() =>
             {
+                var result = new List<GameInfo>();
                 var addedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                // 1. 扫描 ISO 文件
-                foreach (var path in Directory.GetFiles(dir, "*.iso", SearchOption.AllDirectories))
+                foreach (var path in Directory.EnumerateFiles(dir, "*.iso", SearchOption.AllDirectories))
                 {
                     var game = _xboxIdentifier.IdentifyGame(path);
-                    if (game != null && addedPaths.Add(path))
-                    {
-                        EnrichXboxGameFromDatabase(game);
-                        if (_xboxGames.All(g => !string.Equals(g.Path, path, StringComparison.OrdinalIgnoreCase)))
-                            _xboxGames.Add(game);
-                    }
+                    if (game == null || !addedPaths.Add(path)) continue;
+                    EnrichXboxGameFromDatabase(game);
+                    result.Add(game);
                 }
-                // 2. 递归扫描 GOD/XEX 文件夹（文件夹名为 Title ID，或含 default.xex，或含 Content/$C/$T）
-                ScanXboxGameFolders(dir, dir, addedPaths);
-                dgGamesXbox?.Items.Refresh();
-                RefreshXboxFilterOptions();
-                ApplyXboxFilters();
-                UpdateXboxGameCount();
-                UpdateXboxListStatus();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"扫描目录时出错: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
+                ScanXboxGameFolders(dir, addedPaths, result);
+                return result;
+            }, txtXboxListStatus);
+            if (_mainWindowClosed || scanned == null) return;
+            MergeScannedGames(_xboxGames, scanned, false);
+            RefreshXboxFilterOptions();
+            ApplyXboxFilters();
+            UpdateXboxListStatus();
         }
 
-        private void ScanXboxGameFolders(string rootDir, string currentDir, HashSet<string> addedPaths)
+        private void ScanXboxGameFolders(string currentDir, HashSet<string> addedPaths, List<GameInfo> result)
         {
             if (string.IsNullOrEmpty(currentDir) || !Directory.Exists(currentDir)) return;
             try
@@ -3292,17 +3931,16 @@ namespace U_Wii_X_Fusion
                 if (Xbox360GameIdentifier.IsXbox360GameFolder(currentDir))
                 {
                     var game = _xboxIdentifier.IdentifyGame(currentDir);
-                    if (game != null && addedPaths.Add(currentDir) &&
-                        _xboxGames.All(g => !string.Equals(g.Path, currentDir, StringComparison.OrdinalIgnoreCase)))
+                    if (game != null && addedPaths.Add(currentDir))
                     {
                         EnrichXboxGameFromDatabase(game);
-                        _xboxGames.Add(game);
+                        result.Add(game);
                     }
                     return; // 已是游戏目录，不再深入子目录
                 }
-                foreach (var sub in Directory.GetDirectories(currentDir))
+                foreach (var sub in Directory.EnumerateDirectories(currentDir))
                 {
-                    ScanXboxGameFolders(rootDir, sub, addedPaths);
+                    ScanXboxGameFolders(sub, addedPaths, result);
                 }
             }
             catch { }
@@ -3332,17 +3970,21 @@ namespace U_Wii_X_Fusion
 
         private void BtnXboxSelectAll_Click(object sender, RoutedEventArgs e)
         {
+            if (_xboxFilterTimer?.IsEnabled == true) ApplyXboxFilters();
+            var matches = CreateXboxFilter();
             if (_xboxGames == null) return;
             foreach (var g in _xboxGames.Where(x => x != null))
-                g.IsSelected = MatchesXboxFilters(g);
+                g.IsSelected = matches(g);
             dgGamesXbox?.Items.Refresh();
             UpdateXboxListStatus();
         }
 
         private void BtnXboxInvertSelect_Click(object sender, RoutedEventArgs e)
         {
+            if (_xboxFilterTimer?.IsEnabled == true) ApplyXboxFilters();
+            var matches = CreateXboxFilter();
             if (_xboxGames == null) return;
-            foreach (var g in _xboxGames.Where(x => x != null && MatchesXboxFilters(x)))
+            foreach (var g in _xboxGames.Where(x => x != null && matches(x)))
                 g.IsSelected = !g.IsSelected;
             dgGamesXbox?.Items.Refresh();
             UpdateXboxListStatus();
@@ -3428,8 +4070,14 @@ namespace U_Wii_X_Fusion
         {
             var queryWindow = new Xbox360GameQueryWindow(_xboxCoverPath) { Owner = this };
             ShowMainWindowToTray("U-Wii-X Fusion（Xbox 360 游戏查询中）");
-            queryWindow.ShowDialog();
-            RestoreMainWindowFromTray();
+            try
+            {
+                queryWindow.ShowDialog();
+            }
+            finally
+            {
+                RestoreMainWindowFromTray();
+            }
         }
 
         private void BtnXboxFtp_Click(object sender, RoutedEventArgs e)
@@ -4276,13 +4924,28 @@ namespace U_Wii_X_Fusion
         {
             var settings = SettingsManager.GetSettings();
             string dolphinPath = settings.DolphinPath?.Trim();
+            
+            // 如果设置中没有配置或路径无效，尝试使用程序同目录的 Dolphin-x64
             if (string.IsNullOrEmpty(dolphinPath) || !File.Exists(dolphinPath))
             {
-                MessageBox.Show(
-                    AppLanguage.L("请先在设置中配置 Dolphin 模拟器路径！", "Please configure the Dolphin emulator path in settings first!"),
-                    AppLanguage.L("提示", "Tip"),
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                string appDir = AppDomain.CurrentDomain.BaseDirectory;
+                string defaultDolphinPath = Path.Combine(appDir, "Dolphin-x64", "Dolphin.exe");
+                
+                if (File.Exists(defaultDolphinPath))
+                {
+                    dolphinPath = defaultDolphinPath;
+                    // 自动保存到设置
+                    settings.DolphinPath = dolphinPath;
+                    SettingsManager.UpdateSettings(settings);
+                }
+                else
+                {
+                    MessageBox.Show(
+                        AppLanguage.L("请先在设置中配置 Dolphin 模拟器路径，或将 Dolphin-x64 文件夹放在程序同目录下！", "Please configure the Dolphin emulator path in settings first, or place Dolphin-x64 folder in the program directory!"),
+                        AppLanguage.L("提示", "Tip"),
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
             }
 
             // 获取所有选中的游戏
@@ -4360,9 +5023,9 @@ namespace U_Wii_X_Fusion
 
             // 标签页
             if (tabSettings != null) tabSettings.Header = L("设置", "Settings");
-            if (tabWii != null) tabWii.Header = "WII";
-            if (tabWiiU != null) tabWiiU.Header = "WIIU";
-            if (tabXbox != null) tabXbox.Header = "XBOX";
+            if (tabWii != null) tabWii.Header = "Wii / NGC";
+            if (tabWiiU != null) tabWiiU.Header = "Wii U";
+            if (tabXbox != null) tabXbox.Header = "Xbox 360";
 
             // 设置页
             if (txtSettingsTitle != null) txtSettingsTitle.Text = L("设置", "Settings");
@@ -4402,42 +5065,76 @@ namespace U_Wii_X_Fusion
             if (btnListSourceDisk2 != null) btnListSourceDisk2.Content = L("磁盘2", "Disk 2");
             if (btnDisc1CoverPath != null) btnDisc1CoverPath.Content = L("磁盘1封面", "Disc 1 Cover");
             if (btnDisc2CoverPath != null) btnDisc2CoverPath.Content = L("磁盘2封面", "Disc 2 Cover");
-            if (btnGameQuery != null) btnGameQuery.Content = L("Wii游戏数据库查询", "Wii game database");
+            if (btnGameQuery != null) btnGameQuery.Content = L("数据库", "Database");
             if (btnAddSource != null) btnAddSource.Content = L("添加", "Add");
             if (btnSelectMissingOnDisk != null) btnSelectMissingOnDisk.Content = L("选择", "Select");
-            if (btnRemoveSelected != null) btnRemoveSelected.Content = L("删除选中游戏", "Remove selected");
+            if (btnRemoveSelected != null) btnRemoveSelected.Content = L("删除", "Remove");
             if (btnCopyToDisk != null) btnCopyToDisk.Content = L("拷贝", "Copy");
+            if (btnWiiDownloadCovers != null) btnWiiDownloadCovers.Content = L("封面", "Covers");
             if (btnWiiList != null) btnWiiList.Content = L("列表", "List");
-            if (btnRenameGames != null) btnRenameGames.Content = L("游戏重命名", "Rename games");
-            if (btnWiiPluginEditor != null) btnWiiPluginEditor.Content = L("WII插件编辑器", "WII Plugin Editor");
+            if (btnRenameGames != null) btnRenameGames.Content = L("重命名", "Rename");
+            if (btnWiiPluginEditor != null) btnWiiPluginEditor.Content = L("WiiFlow 插件", "WiiFlow");
+            if (btnEmulationWii != null) btnEmulationWii.Content = L("复古系统", "Emulation Wii");
             if (gbDiscCoverWii != null) gbDiscCoverWii.Header = L("Disc 封面", "Disc cover");
             if (gb3DCoverWii != null) gb3DCoverWii.Header = L("3D 封面", "3D cover");
+            if (lblAdvancedWii != null) lblAdvancedWii.Text = L("高级筛选", "Filters");
+            if (lblDetailsWii != null) lblDetailsWii.Text = L("游戏详情", "Game details");
+            if (lblInfoWii != null) lblInfoWii.Text = L("信息", "Information");
+            if (lblSynopsisWii != null) lblSynopsisWii.Text = L("简介", "Synopsis");
+            if (lblSearchWii != null) lblSearchWii.Text = L("搜索", "Search");
+            if (btnWiiSearch != null) btnWiiSearch.Content = L("搜索", "Search");
+            if (btnWiiClearSearch != null) btnWiiClearSearch.Content = L("清除", "Clear");
+            if (btnWiiFilterReset != null) btnWiiFilterReset.Content = L("重置筛选", "Reset");
+            if (lblEmptyWii != null) lblEmptyWii.Text = L("游戏库还是空的", "Your library is empty");
+            if (lblEmptyHintWii != null) lblEmptyHintWii.Text = L("点击「添加」开始管理游戏", "Choose Add to import games");
             ApplyLanguageDataGridWii();
 
             // WIIU 页
             if (txtWiiUSectionTitle != null) txtWiiUSectionTitle.Text = L("Wii U 游戏管理", "Wii U Games");
-            if (btnWiiUGameQuery != null) btnWiiUGameQuery.Content = L("Wii U 游戏数据库", "Wii U game database");
+            if (btnWiiUGameQuery != null) btnWiiUGameQuery.Content = L("数据库", "Database");
             if (btnWiiUAddSource != null) btnWiiUAddSource.Content = L("添加", "Add");
             if (btnWiiUSelect != null) btnWiiUSelect.Content = L("选择", "Select");
-            if (btnWiiURemoveSelected != null) btnWiiURemoveSelected.Content = L("删除选中", "Remove selected");
+            if (btnWiiURemoveSelected != null) btnWiiURemoveSelected.Content = L("删除", "Remove");
             if (btnWiiUCopy != null) btnWiiUCopy.Content = L("拷贝", "Copy");
             if (btnWiiUList != null) btnWiiUList.Content = L("列表", "List");
-            if (btnWiiUDownloadCovers != null) btnWiiUDownloadCovers.Content = L("下载封面", "Download covers");
+            if (btnWiiUDownloadCovers != null) btnWiiUDownloadCovers.Content = L("封面", "Covers");
             if (gbDiscCoverWiiU != null) gbDiscCoverWiiU.Header = L("Disc 封面", "Disc cover");
             if (gb3DCoverWiiU != null) gb3DCoverWiiU.Header = L("3D 封面", "3D cover");
+            if (lblAdvancedWiiU != null) lblAdvancedWiiU.Text = L("高级筛选", "Filters");
+            if (lblDetailsWiiU != null) lblDetailsWiiU.Text = L("游戏详情", "Game details");
+            if (lblInfoWiiU != null) lblInfoWiiU.Text = L("信息", "Information");
+            if (lblSynopsisWiiU != null) lblSynopsisWiiU.Text = L("简介", "Synopsis");
+            if (lblSearchWiiU != null) lblSearchWiiU.Text = L("搜索", "Search");
+            if (btnWiiUSearch != null) btnWiiUSearch.Content = L("搜索", "Search");
+            if (btnWiiUClearSearch != null) btnWiiUClearSearch.Content = L("清除", "Clear");
+            if (btnWiiUFilterReset != null) btnWiiUFilterReset.Content = L("重置筛选", "Reset");
+            if (lblEmptyWiiU != null) lblEmptyWiiU.Text = L("游戏库还是空的", "Your library is empty");
+            if (lblEmptyHintWiiU != null) lblEmptyHintWiiU.Text = L("点击「添加」开始管理游戏", "Choose Add to import games");
             ApplyLanguageDataGridWiiU();
 
             // XBOX 页
             if (txtXboxSectionTitle != null) txtXboxSectionTitle.Text = L("Xbox 360 游戏管理", "Xbox 360 Games");
-            if (btnXboxGameQuery != null) btnXboxGameQuery.Content = L("Xbox 360 游戏数据库", "Xbox 360 game database");
+            if (btnXboxGameQuery != null) btnXboxGameQuery.Content = L("数据库", "Database");
             if (btnXboxAddSource != null) btnXboxAddSource.Content = L("添加", "Add");
             if (btnXboxSelect != null) btnXboxSelect.Content = L("选择", "Select");
-            if (btnXboxRemoveSelected != null) btnXboxRemoveSelected.Content = L("删除选中", "Remove selected");
+            if (btnXboxRemoveSelected != null) btnXboxRemoveSelected.Content = L("删除", "Remove");
             if (btnXboxCopy != null) btnXboxCopy.Content = L("拷贝", "Copy");
+            if (btnXboxDownloadCover != null) btnXboxDownloadCover.Content = L("封面", "Covers");
+            if (btnXboxAddToDb != null) btnXboxAddToDb.Content = L("加入数据库", "Add to DB");
             if (btnXboxList != null) btnXboxList.Content = L("列表", "List");
             if (gbCoverXbox != null) gbCoverXbox.Header = L("封面", "Cover");
             if (gbStatusXbox != null) gbStatusXbox.Header = L("状态", "Status");
             if (txtXboxStatus != null) txtXboxStatus.Text = L("选中游戏显示详情", "Select a game to see details");
+            if (lblAdvancedXbox != null) lblAdvancedXbox.Text = L("高级筛选", "Filters");
+            if (lblDetailsXbox != null) lblDetailsXbox.Text = L("游戏详情", "Game details");
+            if (lblInfoXbox != null) lblInfoXbox.Text = L("信息", "Information");
+            if (lblSynopsisXbox != null) lblSynopsisXbox.Text = L("简介", "Synopsis");
+            if (lblSearchXbox != null) lblSearchXbox.Text = L("搜索", "Search");
+            if (btnXboxSearch != null) btnXboxSearch.Content = L("搜索", "Search");
+            if (btnXboxClearSearch != null) btnXboxClearSearch.Content = L("清除", "Clear");
+            if (btnXboxFilterReset != null) btnXboxFilterReset.Content = L("重置筛选", "Reset");
+            if (lblEmptyXbox != null) lblEmptyXbox.Text = L("游戏库还是空的", "Your library is empty");
+            if (lblEmptyHintXbox != null) lblEmptyHintXbox.Text = L("点击「添加」开始管理游戏", "Choose Add to import games");
             ApplyLanguageDataGridXbox();
         }
 
@@ -4489,8 +5186,14 @@ namespace U_Wii_X_Fusion
                 Owner = this
             };
             ShowMainWindowToTray("U-Wii-X Fusion（Wii 游戏查询中）");
-            queryWindow.ShowDialog();
-            RestoreMainWindowFromTray();
+            try
+            {
+                queryWindow.ShowDialog();
+            }
+            finally
+            {
+                RestoreMainWindowFromTray();
+            }
         }
 
         #endregion

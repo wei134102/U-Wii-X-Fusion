@@ -20,6 +20,8 @@ namespace U_Wii_X_Fusion.Core.Settings
         public string SwitchEmulatorPath { get; set; } = string.Empty;
         /// <summary>PlayStation 模拟器路径（如 C:\Emulators\RPCS3\rpcs3.exe）</summary>
         public string PlayStationEmulatorPath { get; set; } = string.Empty;
+        /// <summary>WIT 工具路径（用于游戏格式转换，如 C:\Tools\wit\wit.exe）</summary>
+        public string WitPath { get; set; } = string.Empty;
 
         /// <summary>Wii 封面下载：2D 封面（cover）</summary>
         public bool DownloadWiiCover2D { get; set; } = true;

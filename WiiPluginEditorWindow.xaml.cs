@@ -34,6 +34,7 @@ namespace U_Wii_X_Fusion
         public WiiPluginEditorWindow()
         {
             InitializeComponent();
+            App.FitWindowOnOpen(this);
             _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wii_plugin_tool.log");
             chkLog.Checked += (s, _) => Log("日志已启用");
             chkLog.Unchecked += (s, _) => Log("日志已禁用");

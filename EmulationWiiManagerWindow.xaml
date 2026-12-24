@@ -1,0 +1,77 @@
+<Window x:Class="U_Wii_X_Fusion.EmulationWiiManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Emulation Wii · 复古游戏管理" Height="640" Width="1120" MinHeight="480" MinWidth="760"
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource PrimaryBg}">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Border Style="{StaticResource RetroCard}" Padding="10,7" Margin="0,0,0,8">
+            <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <WrapPanel>
+                    <Button x:Name="btnRoot" Tag="{StaticResource IconFolder}" Content="选择 SD / SD READY" Style="{StaticResource RetroAccentButton}" Click="ChooseRoot" Margin="0,0,6,4"/>
+                    <Button x:Name="btnScan" Tag="{StaticResource IconReset}" Content="重新扫描" Style="{StaticResource RetroButtonBase}" Click="Rescan" Margin="0,0,6,4" IsEnabled="False"/>
+                    <Button x:Name="btnImportRom" Tag="{StaticResource IconAdd}" Content="导入 ROM" Style="{StaticResource RetroButtonBase}" Click="ImportRom" Margin="0,0,6,4" IsEnabled="False"/>
+                    <Button x:Name="btnConfig" Tag="{StaticResource IconData}" Content="核心 / CFG" Style="{StaticResource RetroButtonBase}" Click="ShowConfig" Margin="0,0,6,4" IsEnabled="False"/>
+                    <Button x:Name="btnArtwork" Tag="{StaticResource IconImage}" Content="匹配本地封面" Style="{StaticResource RetroButtonBase}" Click="MatchArtwork" Margin="0,0,6,4" IsEnabled="False"/>
+                    <Button x:Name="btnExport" Tag="{StaticResource IconExport}" Content="生成缺失 GX" Style="{StaticResource RetroAccentButton}" Click="ExportMissing" Margin="0,0,0,4" IsEnabled="False"/>
+                </WrapPanel>
+                <TextBlock Grid.Row="1" x:Name="txtRoot" Text="请选择带有 roms 和 apps/emulation_wii 的根目录" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+            </Grid>
+        </Border>
+        <Border Grid.Row="1" Style="{StaticResource RetroCard}" Padding="8,5" Margin="0,0,0,8">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <ComboBox x:Name="cmbPlatform" Style="{StaticResource RetroComboBox}" SelectionChanged="FilterChanged" Margin="0,0,8,0"/>
+                <TextBox Grid.Column="1" x:Name="txtSearch" Style="{StaticResource RetroTextBox}" TextChanged="FilterChanged" ToolTip="按中文名称、别名、ROM 路径搜索" Margin="0,0,8,0"/>
+                <CheckBox Grid.Column="2" x:Name="chkMissing" Content="仅缺失/异常封面" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" Checked="FilterChanged" Unchecked="FilterChanged"/>
+            </Grid>
+        </Border>
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="3*" MinWidth="420"/><ColumnDefinition Width="8"/><ColumnDefinition Width="1.3*" MinWidth="260" MaxWidth="400"/></Grid.ColumnDefinitions>
+            <DataGrid x:Name="dgRoms" Style="{StaticResource RetroDataGrid}" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
+                      SelectionMode="Single" SelectionChanged="RomSelected" EnableRowVirtualization="True" EnableColumnVirtualization="True">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Header="机种" Binding="{Binding System}" Width="88"/>
+                    <DataGridTextColumn Header="名称" Binding="{Binding Title}" Width="1.4*"/>
+                    <DataGridTextColumn Header="ROM 相对路径" Binding="{Binding Relative}" Width="1.5*"/>
+                    <DataGridTextColumn Header="目录" Binding="{Binding CatalogState}" Width="92"/>
+                    <DataGridTextColumn Header="封面" Binding="{Binding CoverState}" Width="58"/>
+                    <DataGridTextColumn Header="匹配" Binding="{Binding Match}" Width="120"/>
+                </DataGrid.Columns>
+            </DataGrid>
+            <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Center" VerticalAlignment="Stretch" Background="{DynamicResource DividerColor}"/>
+            <Border Grid.Column="2" Style="{StaticResource RetroCard}" Padding="10">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <TextBlock Text="封面预览" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,7"/>
+                        <UniformGrid Columns="2" Margin="0,0,0,6">
+                            <StackPanel Margin="0,0,4,0">
+                                <TextBlock Text="当前 GX" FontSize="11" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center"/>
+                                <Image x:Name="imgCurrent" Height="150" Stretch="Uniform" Margin="0,5,0,0"/>
+                            </StackPanel>
+                            <StackPanel Margin="4,0,0,0">
+                                <TextBlock Text="候选 / 转换预览" FontSize="11" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Center"/>
+                                <Image x:Name="imgCandidate" Height="150" Stretch="Uniform" Margin="0,5,0,0"/>
+                            </StackPanel>
+                        </UniformGrid>
+                        <TextBlock x:Name="txtTitle" Text="请选择 ROM" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{DynamicResource TextPrimary}"/>
+                        <TextBlock x:Name="txtInfo" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource TextSecondary}" Margin="0,5,0,8"/>
+                        <Button x:Name="btnSingle" Tag="{StaticResource IconImage}" Content="为选中 ROM 选择封面" Style="{StaticResource RetroButtonBase}" Click="ChooseSingleArtwork" Margin="0,0,0,5" IsEnabled="False"/>
+                        <Button x:Name="btnSaveCover" Tag="{StaticResource IconSave}" Content="写入此 GX 封面" Style="{StaticResource RetroAccentButton}" Click="SaveSelectedCover" Margin="0,0,0,5" IsEnabled="False"/>
+                        <Button x:Name="btnDecode" Tag="{StaticResource IconExport}" Content="将现有 GX 导出 PNG" Style="{StaticResource RetroButtonBase}" Click="DecodeSelectedCover" Margin="0,0,0,5" IsEnabled="False"/>
+                        <TextBlock Text="160 × 208 · RGBA8 · 每张 130 KiB。保持原图比例，透明补边，不修改 ROM、TSV 或核心配置。批量转换仅写入缺失封面；同名 ROM 需路径唯一匹配或手动选图。" TextWrapping="Wrap" FontSize="10.5" Foreground="{DynamicResource TextMuted}"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+        <Border Grid.Row="3" Background="{DynamicResource SecondaryBg}" Padding="9,5" Margin="0,8,0,0">
+            <TextBlock x:Name="txtStatus" Text="独立管理器 · 不修改 WiiFlow / USB Loader GX" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" FontSize="11"/>
+        </Border>
+    </Grid>
+</Window>
