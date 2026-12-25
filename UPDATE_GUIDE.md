@@ -101,3 +101,14 @@ var updateService = new UpdateService("你的用户名", "你的仓库名");
    - 更新后检查版本号是否更新
    - 检查设置是否保留
    - 检查功能是否正常
+
+
+## GitHub Actions 自动发布（v1.0.0.17 起）
+
+- 以 Properties/AssemblyInfo.cs 的 AssemblyVersion 与 AssemblyFileVersion 为唯一版本来源，两项必须完全一致（四段数字）。
+- main 每次推送都会自动运行 Build, test and publish：NuGet 还原 → Windows x86 Release 编译 → Emulation Wii 适配回归 → 校验真实 EXE 版本 → 生成便携 ZIP 与 SHA-256。
+- 仅当源码版本高于当前 Latest Release 且尚未发布时，才自动创建对应 v版本号标签及正式 Release。发布标签指向实际编译测试的提交；不自动改源码版本，不推送机器人版本提交，不覆盖现有同版本资产。
+- Pull Request 只构建、测试和上传 Actions artifact，不发布。需要手动重试时，在 Actions 选择 Build, test and publish → Run workflow；取消 publish 可以仅构建。
+- ZIP 从明确清单打包，包含主程序、Patcher、NET Framework 依赖、SQLite x86/x64 原生 DLL、中文资源、图标和必要游戏元数据，不包含本机 CONFIG、缓存、日志、ROM 或 PDB。首次使用可完整解压运行；既有客户端自动更新仍保留其 CONFIG 和 Data。
+- 发布 job 使用 GitHub 自带的 GITHUB_TOKEN（仅发布阶段 contents:write），不要求添加个人访问令牌。
+- 本地检验：运行 powershell -NoProfile -File .github/scripts/package-release.ps1 -BuildDir bin/x86/Release -OutputDir obj/release-check，输出目录须尚无同名 ZIP。

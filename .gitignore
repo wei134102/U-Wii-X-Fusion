@@ -37,3 +37,6 @@ TestResults/
 # 忽略调试文件
 *.pdb
 *.vshost.*
+
+# Generated release archives
+release-output/

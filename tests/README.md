@@ -26,3 +26,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/Test-EmulationWiiAdapt
 ```
 
 Expected: ALL 23 CHECKS PASSED. Uses synthetic files under obj; no actual SD write, no real ROM contents. The checks include byte order, round-trip, aspect-preserving conversion, duplicate variants, exact full-relative cover paths, backup and no-overwrite behavior.
+
+
+## Release packaging and publication guards
+
+The release workflow uses package-release.ps1 to check source/EXE version equality and an explicit 21-file manifest, then verifies the ZIP entries and writes SHA-256. Test-PublishRelease.ps1 mocks GitHub API and CLI locally, covering a new release, an existing version, a downgrade, a tag at the wrong commit and a bad checksum. Run each case in a separate pwsh process from the repository root; no live network calls are made by these fixtures.
